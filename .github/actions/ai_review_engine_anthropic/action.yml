@@ -112,7 +112,7 @@ runs:
       # node on PATH. Pinned to a commit SHA, same as the Kimi engine.
       uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4.4.0
       with:
-        node-version: "22"
+        node-version: "22.24.0"
 
     - name: Install path guard (Claude Code)
       shell: bash
