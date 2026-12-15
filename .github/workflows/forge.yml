@@ -259,8 +259,10 @@ on:
           Pass --fast: ONE agent takes the change from analysis to a verified
           diff, with no planner/reviewer stage and no OpenSpec files.
 
-          Default false: full DSTP (plan + OpenSpec). Slack asks before auto
-          whether to use --fast. Callers may still pass true.
+          Default false: full DSTP (plan + OpenSpec). Forge's Slack bot passes
+          true only when a person asked for a fast run and answered its lane
+          question with fast, never on a bot's request. Callers may still pass
+          true.
         required: false
         default: false
         type: boolean
