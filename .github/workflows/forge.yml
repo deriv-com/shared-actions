@@ -4037,11 +4037,12 @@ jobs:
           # Already scrubbed at the source.
           STOP=""
           # The forge-qa marker (forge-agent#411): QA_MARK is set only by the
-          # branches below that report on a PR (no change, update, opened or
-          # updated), and QA_READY only where the completion says the PR is
-          # ready. qa_clean must hold too: Run Forge finished cleanly and its
-          # review gate judged the AI reviews of the very head Report read
-          # (QA_HEAD) as approved. Without a judged head it is never ready.
+          # branches below that report on a PR (no change, update, and the
+          # opened, updated, checked or could not revise outcomes), and
+          # QA_READY only where the completion says the PR is ready.
+          # qa_clean must hold too: Run Forge finished cleanly and its review
+          # gate judged the AI reviews of the very head Report read (QA_HEAD)
+          # as approved. Without a judged head it is never ready.
           QA_MARK=0
           QA_READY=0
           qa_clean() {
@@ -4575,11 +4576,6 @@ jobs:
               [ "${AI_REVIEWS_REPLIED:-}" = "1" ] && FACTS="${FACTS} Replied on the PR to $(plural "${AI_REVIEWS_REPLIED_COUNT:-0}" "AI review comment" "AI review comments")."
             elif [ "$(num_or_zero "${AI_APPROVALS:-}")" != "0" ]; then
               FACTS="${GREEN_WORDING}. The AI reviewer approved this PR and raised no new defects."
-              # The ready branch of this completion: the check read above is
-              # green under Report's rules and the AI reviewer approved. A
-              # STOP or a failed read below clears it through EMOJI, and
-              # qa_clean at the marker ties the approval to QA_HEAD.
-              QA_READY=1
             elif [ "${AI_REVIEWS_REPLIED:-}" = "1" ]; then
               FACTS="${GREEN_WORDING}. Replied on the PR to $(plural "${AI_REVIEWS_REPLIED_COUNT:-0}" "AI review comment" "AI review comments")."
             elif [ "${AI_READ:-}" = "1" ]; then
@@ -4613,8 +4609,15 @@ jobs:
               HEAD_SLACK="Could not read ${READ_WHAT} on ${PR_SLACK}${ISSUE_OF}, so Forge stopped revising."
               HEAD_MD="Could not read ${READ_WHAT} on #${PR_NUM}, so Forge stopped revising."
             fi
-            # Ready for QA only if the completion still ends as a success.
-            [ "$EMOJI" = "✅" ] || QA_READY=0
+            # Ready for QA when the completion still ends as a success: the
+            # check read is green under Report's rules and nothing is left
+            # (no pending or settling check, thread, Slack request or AI
+            # item, review warning, STOP or failed read). The approval is
+            # the review gate's judgement of QA_HEAD, checked by qa_clean at
+            # the marker, the same rule as the no-change branch. An approval
+            # whose nits Forge declined counts, so AI_APPROVALS only picks
+            # the wording above.
+            [ "$EMOJI" = "✅" ] && QA_READY=1
             BODY=$(printf '🔨 %s\n\n%s\nTook %s.' "$HEAD_MD" "${DETAILS_MD:+$DETAILS_MD$NL}" "$TOOK")
             if [ "$EMOJI" = "✅" ]; then
               SLACK_TEXT=$(printf '%s%s\n%sTook %s.' "$WHO" "$HEAD_SLACK" "${DETAILS_SLACK:+$DETAILS_SLACK$NL}" "$TOOK")

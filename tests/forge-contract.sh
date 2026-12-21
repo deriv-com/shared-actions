@@ -1516,6 +1516,13 @@ run_case() {  # run_case <case dir>
   jq -rs '[.[] | select(.url | endswith("chat.update")) | .p.text] | last // ""' "$c/slack.jsonl" > "$c/quiet.txt" 2>/dev/null || true
 }
 has() { grep -qF -- "$2" "$1"; }
+# The forge-qa marker helpers (forge-agent#411), used by run_case checks too.
+# qa_body <case dir>: the issue comment body Report PATCHed.
+qa_body() {
+  awk '/^api --method PATCH repos\/o\/r\/issues\/comments\/55 / {f=1; sub(/.* -f body=/, "")} f {print} f && / --silent$/ {exit}' "$1/gh.log" | sed 's/ --silent$//'
+}
+qa_marker() { local b; b=$(qa_body "$1"); grep -E '^<!-- forge-qa:' <<< "$b" || true; }
+qa_heads() { grep -cxF "pr view https://github.com/o/r/pull/7 --json headRefOid --jq .headRefOid" "$1/gh.log" || true; }
 reply_for() { jq -r --arg id "$2" 'select(.id == $id) | .body' "$1/replies.jsonl"; }
 reactions() {  # reactions <case dir> <add|remove>  -> comma-joined emoji names
   jq -rs --arg m "reactions.$2" '[.[] | select(.url | endswith($m)) | .p.name] | join(",")' "$1/slack.jsonl" 2>/dev/null || true
@@ -2601,6 +2608,11 @@ check '[ "$(cat "$C/run.rc")" = 0 ] && [ ! -s "$C/unhandled.log" ] && [ ! -f "$C
   "an approval an earlier run answered ends the loop with no extra round"
 check 'grep -qxF "review_head=$(sha_of a)" "$C/out"' \
   "Run Forge outputs the head its review gate judged, for the forge-qa marker"
+# End to end: Report gets review_state and review_head through the step's
+# real env block. The approval carried a nit an earlier run declined, so it
+# adds no clean approval (ai_approvals=0), and the judged head still counts.
+check 'grep -qxF "ai_approvals=0" "$C/out" && [ "$(qa_marker "$C")" = "<!-- forge-qa: ready=1 pr=7 head=$(sha_of a) -->" ]' \
+  "qa: an approved, green run reads review_head through the outputs and is marked ready=1 (got $(qa_marker "$C"))"
 
 check '! grep -q "unanswered_head_review" "$WF"' \
   "one rule decides which late review is read again: the round's own read"
@@ -3000,12 +3012,6 @@ qa_case() {  # qa_case <name> <setup command> <VAR=value...>  -> prints the case
     "$@" bash -e "$c/report.sh" > "$c/report.log" 2>&1 || true
   printf '%s' "$c"
 }
-# qa_body <case dir>: the issue comment body Report PATCHed.
-qa_body() {
-  awk '/^api --method PATCH repos\/o\/r\/issues\/comments\/55 / {f=1; sub(/.* -f body=/, "")} f {print} f && / --silent$/ {exit}' "$1/gh.log" | sed 's/ --silent$//'
-}
-qa_marker() { local b; b=$(qa_body "$1"); grep -E '^<!-- forge-qa:' <<< "$b" || true; }
-qa_heads() { grep -cxF "pr view https://github.com/o/r/pull/7 --json headRefOid --jq .headRefOid" "$1/gh.log" || true; }
 A40=$(sha_of a)
 B40=$(sha_of b)
 QA_SCAN_ONLY="printf 'E2E\tpass\t4s\thttps://x/1\t\nTrivy SCA\tfail\t1s\thttps://x/3\t\ntest\tpass\t4m\thttps://x/4\t\n' > pr_checks.txt"
@@ -3054,9 +3060,15 @@ check '[ "$(qa_marker "$C")" = "<!-- forge-qa: ready=0 pr=7 head=$A40 -->" ]' \
 C=$(qa_case qa_ci_failing ':' 'UNRELATED_CHECKS=[]')
 check '[ "$(qa_marker "$C")" = "<!-- forge-qa: ready=0 pr=7 head=$A40 -->" ]' \
   "qa: a failing non-ignored check is ready=0 (got $(qa_marker "$C"))"
-C=$(qa_case qa_no_approval ':' AI_APPROVALS=0)
-check '[ "$(qa_marker "$C")" = "<!-- forge-qa: ready=0 pr=7 head=$A40 -->" ]' \
-  "qa: green CI without an AI approval is ready=0 (got $(qa_marker "$C"))"
+# The gate judged the head approved, but that approval carried a nit Forge
+# declined, so no clean approval is counted (AI_APPROVALS=0). It still
+# counts, in the PR branch and in the no-change branch alike.
+C=$(qa_case qa_approved_declined_nit ':' AI_APPROVALS=0)
+check '[ "$(qa_marker "$C")" = "<!-- forge-qa: ready=1 pr=7 head=$A40 -->" ] && [[ "$(completion_of "$C")" == *"Updated "* ]]' \
+  "qa: a judged approval with a declined nit and green CI is ready=1 on a PR completion (got $(qa_marker "$C"))"
+C=$(qa_case qa_no_change_declined_nit ':' AI_APPROVALS=0 NO_CHANGE=1 PUSHED=)
+check '[ "$(qa_marker "$C")" = "<!-- forge-qa: ready=1 pr=7 head=$A40 -->" ] && [[ "$(completion_of "$C")" == *"Checked "* ]]' \
+  "qa: the same judged approval is ready=1 on a no-change completion (got $(qa_marker "$C"))"
 C=$(qa_case qa_threads_left ':' THREADS_REMAINING=1)
 check '[ "$(qa_marker "$C")" = "<!-- forge-qa: ready=0 pr=7 head=$A40 -->" ]' \
   "qa: an unaddressed human thread is ready=0 (got $(qa_marker "$C"))"
@@ -3093,11 +3105,14 @@ C=$(qa_case qa_unresolved ':' PR_UNRESOLVED=1)
 check '[ -z "$(qa_marker "$C")" ] && [ "$(qa_heads "$C")" = 0 ] && [[ "$(completion_of "$C")" == *"No open PR is linked"* ]]' \
   "qa: an unresolved PR gets no marker and reads no head"
 C=$(qa_case qa_head_moved "printf '%s\n%s\n' $A40 $B40 > head_seq")
-check '[ -z "$(qa_marker "$C")" ] && has "$C/report.log" "::notice::No forge-qa marker: the PR head moved while Report read its checks"' \
+check '[ -z "$(qa_marker "$C")" ] && grep -qxF "::notice::No forge-qa marker: the PR head moved while Report read its checks" "$C/report.log"' \
   "qa: a head that moved during the checks read gives no marker, and the log says so"
 C=$(qa_case qa_head_unread 'touch head_fail_all')
-check '[ -z "$(qa_marker "$C")" ] && [ "$(qa_heads "$C")" = 2 ] && [ "$(grep -cx 5 "$C/sleep.log")" = 1 ] && has "$C/report.log" "::notice::No forge-qa marker: the PR head could not be read"' \
+check '[ -z "$(qa_marker "$C")" ] && [ "$(qa_heads "$C")" = 2 ] && [ "$(grep -cx 5 "$C/sleep.log")" = 1 ] && grep -qxF "::notice::No forge-qa marker: the PR head could not be read" "$C/report.log"' \
   "qa: an unreadable head is retried once, then gives no marker, and the log says so"
+C=$(qa_case qa_head_unread_after "printf '%s\n' $A40 > head_seq; touch head_fail_all")
+check '[ -z "$(qa_marker "$C")" ] && [ "$(qa_heads "$C")" = 3 ] && grep -qxF "::notice::No forge-qa marker: the PR head could not be read after the checks read" "$C/report.log"' \
+  "qa: a head that cannot be read after the checks read gives no marker, and the log says so"
 C=$(qa_case qa_head_retry "printf '\n%s\n%s\n' $A40 $A40 > head_seq")
 check '[ "$(qa_marker "$C")" = "<!-- forge-qa: ready=1 pr=7 head=$A40 -->" ] && [ "$(qa_heads "$C")" = 3 ]' \
   "qa: a head read that fails once and then succeeds still gives the marker (got $(qa_marker "$C"))"
