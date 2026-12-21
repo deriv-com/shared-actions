@@ -3630,6 +3630,11 @@ jobs:
                 echo "review_stop=$REVIEW_STOP"
                 echo "review_heads=$(printf '%s' "${REVIEW_HEADS:-[]}" | jq -c 'if type == "array" then . else [] end' 2>/dev/null || echo '[]')"
               } >> "$GITHUB_OUTPUT"
+              # The head that verdict is about, so Report can tie an
+              # approval to the head it marks for QA (forge-agent#411).
+              if [[ "${REVIEW_HEAD:-}" =~ ^[0-9a-f]{40}$ ]]; then
+                echo "review_head=$REVIEW_HEAD" >> "$GITHUB_OUTPUT"
+              fi
             fi
             # A run that pushed is not a no-change run, even when a later
             # round changed nothing.
@@ -3721,6 +3726,7 @@ jobs:
           UPDATE_NO_CHECKS: ${{ steps.forge.outputs.update_no_checks }}
           HEAD_REVIEW: ${{ steps.forge.outputs.head_review }}
           REVIEW_STATE: ${{ steps.forge.outputs.review_state }}
+          REVIEW_HEAD: ${{ steps.forge.outputs.review_head }}
           REVIEW_STOP: ${{ steps.forge.outputs.review_stop }}
           REVIEW_HEADS: ${{ steps.forge.outputs.review_heads }}
           FRESH_REVIEW_COMMITS: ${{ steps.forge.outputs.fresh_review_commits }}
@@ -3818,18 +3824,45 @@ jobs:
           # (forge-agent#411). Read on a Slack-thread run only, once before
           # and once after the checks read, and kept only when both reads
           # agree on a full 40-hex SHA, so a push in between leaves it empty.
+          # QA_HEAD_WHY says why there is no head, for the log line that
+          # explains a missing marker.
           QA_HEAD=""
+          QA_HEAD_WHY=""
           QA_THREAD=0
           [ -n "${SLACK_CHANNEL:-}" ] && [ -n "${SLACK_THREAD_TS:-}" ] && QA_THREAD=1
-          # An unresolved PR is reported before either marked branch.
+          # An unresolved PR is reported before any marked branch, so it is
+          # never marked and its head is not read. Fork and auto-on-PR runs
+          # have no PR_URL, so they read nothing either.
           [ "${PR_UNRESOLVED:-}" = "1" ] && QA_THREAD=0
+          # One head read with one retry 5s later, for a 502 or rate limit.
+          # Prints the head only when it is 40 lowercase hex.
+          qa_read_head() {
+            local h tries=0
+            while [ "$tries" -lt 2 ]; do
+              [ "$tries" -gt 0 ] && sleep 5
+              h=$(gh pr view "$PR_URL" --json headRefOid --jq .headRefOid 2>/dev/null || true)
+              if [[ "$h" =~ ^[0-9a-f]{40}$ ]]; then
+                printf '%s' "$h"
+                return 0
+              fi
+              tries=$((tries + 1))
+            done
+            return 1
+          }
           if [ -n "${PR_URL:-}" ]; then
             QA_HEAD_BEFORE=""
-            [ "$QA_THREAD" = "1" ] && QA_HEAD_BEFORE=$(gh pr view "$PR_URL" --json headRefOid --jq .headRefOid 2>/dev/null || true)
+            if [ "$QA_THREAD" = "1" ]; then
+              QA_HEAD_BEFORE=$(qa_read_head) || QA_HEAD_WHY="the PR head could not be read"
+            fi
             read_pr_checks "$PR_URL"
-            if [ "$QA_THREAD" = "1" ] && [[ "$QA_HEAD_BEFORE" =~ ^[0-9a-f]{40}$ ]]; then
-              QA_HEAD_AFTER=$(gh pr view "$PR_URL" --json headRefOid --jq .headRefOid 2>/dev/null || true)
-              [ "$QA_HEAD_AFTER" = "$QA_HEAD_BEFORE" ] && QA_HEAD="$QA_HEAD_BEFORE"
+            if [ -n "$QA_HEAD_BEFORE" ]; then
+              if ! QA_HEAD_AFTER=$(qa_read_head); then
+                QA_HEAD_WHY="the PR head could not be read after the checks read"
+              elif [ "$QA_HEAD_AFTER" != "$QA_HEAD_BEFORE" ]; then
+                QA_HEAD_WHY="the PR head moved while Report read its checks"
+              else
+                QA_HEAD="$QA_HEAD_BEFORE"
+              fi
             fi
           fi
           echo "ci_failing=$CI_FAILING"
@@ -4004,10 +4037,20 @@ jobs:
           # Already scrubbed at the source.
           STOP=""
           # The forge-qa marker (forge-agent#411): QA_MARK is set only by the
-          # two branches below that report on an opened or updated PR, and
-          # QA_READY only where the completion says the PR is ready.
+          # branches below that report on a PR (no change, update, opened or
+          # updated), and QA_READY only where the completion says the PR is
+          # ready. qa_clean must hold too: Run Forge finished cleanly and its
+          # review gate judged the AI reviews of the very head Report read
+          # (QA_HEAD) as approved. Without a judged head it is never ready.
           QA_MARK=0
           QA_READY=0
+          qa_clean() {
+            [ "${OUTCOME:-}" = "success" ] \
+              && [ "${REVISE_TROUBLE:-}" != "1" ] \
+              && [ "${REVIEW_STATE:-}" = "approved" ] \
+              && [[ "${REVIEW_HEAD:-}" =~ ^[0-9a-f]{40}$ ]] \
+              && [ "$REVIEW_HEAD" = "$QA_HEAD" ]
+          }
           if [ -n "${DSTP_ERROR:-}" ]; then
             STOP="Stopped: $(printf '%s' "$DSTP_ERROR" | slack_escape | cut -c1-500)"
             TROUBLE=""
@@ -4312,6 +4355,20 @@ jobs:
             DETAILS_MD=$(detail_lines '- ' "$STOP" "$DONE" "$ITEMS_SUMMARY" "$HANDLED" ${REVIEW_LINES[@]+"${REVIEW_LINES[@]}"} "$CONFLICT_LINE" "$NOT_OURS" "$TROUBLE")
             BODY=$(printf '🔨 %s %s\n\n%s\nTook %s.' "$HEAD_MD" "$FACTS" "${DETAILS_MD:+$DETAILS_MD$NL}" "$TOOK")
             LABEL="forge:done"
+            # A no-change run on a PR is marked too: a revise that changes
+            # nothing can still find the PR ready. Ready needs the same
+            # check read the PR completion calls green (CI read, nothing
+            # failing outside ignored scans and checks that are not this
+            # PR's, nothing pending), nothing left to address, no stop and
+            # no failed read; qa_clean adds the approval of this head.
+            if [ -n "${PR_URL:-}" ]; then
+              QA_MARK=1
+              if [ "$REVIEW_WARN" = "0" ] && [ -z "${READ_FAILED:-}" ] && [ -z "$STOP" ] && [ "$CI_STATE" = "ok" ] \
+                && [ "${CI_FAILING:-0}" = "0" ] && [ "${CI_PENDING:-0}" = "0" ] && [ -z "$SETTLE_LIST" ] \
+                && [ "$THREADS_LEFT" = "0" ] && [ "$SLACK_REMAINING" = "0" ] && [ "$REMAINING" = "0" ]; then
+                QA_READY=1
+              fi
+            fi
             SLACK_TEXT=$(printf '%s%s %s %s\n%sTook %s.' "$WHO" "$LEAD" "$HEAD_SLACK" "$FACTS" "${DETAILS_SLACK:+$DETAILS_SLACK$NL}" "$TOOK")
           elif [ "$OUTCOME" = "success" ] && [ -z "${PR_URL:-}" ]; then
             FACTS="No code change needed."
@@ -4324,8 +4381,10 @@ jobs:
             # Conflicts-only. The headline says what happened to the branch;
             # the CI and AI lines describe the new commit after the settle
             # wait (settle_after_update). Findings are reported and offered
-            # as a revise, never fixed in this mode. Never ready for QA: this
-            # mode does not report an AI approval.
+            # as a revise, never fixed in this mode. Never ready for QA: an
+            # update only merges the base in and runs no review gate, so no
+            # judged approval of the new head exists (and readiness for QA
+            # is out of scope for a conflicts-only run).
             QA_MARK=1
             EMOJI=""
             HEAD_SHA7=$(printf '%s' "${PR_HEAD_SHA:-}" | tr -cd '0-9a-f' | cut -c1-7)
@@ -4516,9 +4575,10 @@ jobs:
               [ "${AI_REVIEWS_REPLIED:-}" = "1" ] && FACTS="${FACTS} Replied on the PR to $(plural "${AI_REVIEWS_REPLIED_COUNT:-0}" "AI review comment" "AI review comments")."
             elif [ "$(num_or_zero "${AI_APPROVALS:-}")" != "0" ]; then
               FACTS="${GREEN_WORDING}. The AI reviewer approved this PR and raised no new defects."
-              # The only ready branch: every non-ignored check green (an
-              # ignored scan may fail) and the AI reviewer approved. A STOP
-              # or a failed read below clears it through EMOJI.
+              # The ready branch of this completion: the check read above is
+              # green under Report's rules and the AI reviewer approved. A
+              # STOP or a failed read below clears it through EMOJI, and
+              # qa_clean at the marker ties the approval to QA_HEAD.
               QA_READY=1
             elif [ "${AI_REVIEWS_REPLIED:-}" = "1" ]; then
               FACTS="${GREEN_WORDING}. Replied on the PR to $(plural "${AI_REVIEWS_REPLIED_COUNT:-0}" "AI review comment" "AI review comments")."
@@ -4653,15 +4713,26 @@ jobs:
           # The forge-qa marker goes just before it, on a Slack-thread run
           # that reported on a PR (forge-agent#411):
           # <!-- forge-qa: ready=1|0 pr=<N> head=<40-hex sha> -->. ready=1
-          # means all non-ignored checks green and the AI reviewer approved
-          # that head, with no stop or failed read. Built only from checked
-          # values; with the PR number or head unknown there is no marker.
-          [ "$QA_READY" = "1" ] || QA_READY=0
-          if [ "$QA_MARK" = "1" ] && [ "$QA_THREAD" = "1" ] \
-            && [[ "$PR_NUM" =~ ^[1-9][0-9]{0,8}$ ]] \
-            && [ "${PR_URL:-}" = "https://github.com/${GITHUB_REPOSITORY}/pull/${PR_NUM}" ] \
-            && [[ "$QA_HEAD" =~ ^[0-9a-f]{40}$ ]]; then
-            BODY=$(printf '%s\n\n<!-- forge-qa: ready=%s pr=%s head=%s -->' "$BODY" "$QA_READY" "$PR_NUM" "$QA_HEAD")
+          # means Report's check read of that head is green under its own
+          # rules (ignored scans, checks that also fail on the base and
+          # environmental checks do not count), nothing is left to address,
+          # the run ended cleanly with no stop or failed read, and Run
+          # Forge's review gate judged the AI reviews of that same head as
+          # approved. A failed or cancelled run with a PR is ready=0. Built
+          # only from checked values; with the PR number or head unknown
+          # there is no marker, and the log says why.
+          if [ "$QA_READY" != "1" ] || ! qa_clean; then
+            QA_READY=0
+          fi
+          if [ "$QA_MARK" = "1" ] && [ "$QA_THREAD" = "1" ]; then
+            if ! [[ "$PR_NUM" =~ ^[1-9][0-9]{0,8}$ ]] \
+              || [ "${PR_URL:-}" != "https://github.com/${GITHUB_REPOSITORY}/pull/${PR_NUM}" ]; then
+              echo "::notice::No forge-qa marker: the PR URL is not a PR of ${GITHUB_REPOSITORY}"
+            elif ! [[ "$QA_HEAD" =~ ^[0-9a-f]{40}$ ]]; then
+              echo "::notice::No forge-qa marker: ${QA_HEAD_WHY:-the PR head is unknown}"
+            else
+              BODY=$(printf '%s\n\n<!-- forge-qa: ready=%s pr=%s head=%s -->' "$BODY" "$QA_READY" "$PR_NUM" "$QA_HEAD")
+            fi
           fi
           if [[ "${GITHUB_RUN_ID:-}" =~ ^[0-9]+$ ]]; then
             BODY=$(printf '%s\n\n<!-- forge-run: %s -->' "$BODY" "$GITHUB_RUN_ID")
