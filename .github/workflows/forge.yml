@@ -3814,8 +3814,23 @@ jobs:
           CI_FAILING_NAMES=""
           CI_IGNORED_FAILING_NAMES=""
           CI_STATE="unknown"
+          # The PR head these checks describe, for the forge-qa marker
+          # (forge-agent#411). Read on a Slack-thread run only, once before
+          # and once after the checks read, and kept only when both reads
+          # agree on a full 40-hex SHA, so a push in between leaves it empty.
+          QA_HEAD=""
+          QA_THREAD=0
+          [ -n "${SLACK_CHANNEL:-}" ] && [ -n "${SLACK_THREAD_TS:-}" ] && QA_THREAD=1
+          # An unresolved PR is reported before either marked branch.
+          [ "${PR_UNRESOLVED:-}" = "1" ] && QA_THREAD=0
           if [ -n "${PR_URL:-}" ]; then
+            QA_HEAD_BEFORE=""
+            [ "$QA_THREAD" = "1" ] && QA_HEAD_BEFORE=$(gh pr view "$PR_URL" --json headRefOid --jq .headRefOid 2>/dev/null || true)
             read_pr_checks "$PR_URL"
+            if [ "$QA_THREAD" = "1" ] && [[ "$QA_HEAD_BEFORE" =~ ^[0-9a-f]{40}$ ]]; then
+              QA_HEAD_AFTER=$(gh pr view "$PR_URL" --json headRefOid --jq .headRefOid 2>/dev/null || true)
+              [ "$QA_HEAD_AFTER" = "$QA_HEAD_BEFORE" ] && QA_HEAD="$QA_HEAD_BEFORE"
+            fi
           fi
           echo "ci_failing=$CI_FAILING"
           echo "ci_pending=$CI_PENDING"
@@ -3988,6 +4003,11 @@ jobs:
           # details: a conflict stop, a red verify, a blocked Forge API call.
           # Already scrubbed at the source.
           STOP=""
+          # The forge-qa marker (forge-agent#411): QA_MARK is set only by the
+          # two branches below that report on an opened or updated PR, and
+          # QA_READY only where the completion says the PR is ready.
+          QA_MARK=0
+          QA_READY=0
           if [ -n "${DSTP_ERROR:-}" ]; then
             STOP="Stopped: $(printf '%s' "$DSTP_ERROR" | slack_escape | cut -c1-500)"
             TROUBLE=""
@@ -4304,7 +4324,9 @@ jobs:
             # Conflicts-only. The headline says what happened to the branch;
             # the CI and AI lines describe the new commit after the settle
             # wait (settle_after_update). Findings are reported and offered
-            # as a revise, never fixed in this mode.
+            # as a revise, never fixed in this mode. Never ready for QA: this
+            # mode does not report an AI approval.
+            QA_MARK=1
             EMOJI=""
             HEAD_SHA7=$(printf '%s' "${PR_HEAD_SHA:-}" | tr -cd '0-9a-f' | cut -c1-7)
             SHOW_SHA="${MERGE_SHA:-$HEAD_SHA7}"
@@ -4428,6 +4450,7 @@ jobs:
             LABEL="forge:done"
           elif [ -n "${PR_URL:-}" ]; then
             PUSHED_PENDING=0
+            QA_MARK=1
             EMOJI="✅"
             if [ "$CI_STATE" = "none" ]; then
               FACTS="No CI checks have reported on the PR yet. See the PR checks."
@@ -4493,6 +4516,10 @@ jobs:
               [ "${AI_REVIEWS_REPLIED:-}" = "1" ] && FACTS="${FACTS} Replied on the PR to $(plural "${AI_REVIEWS_REPLIED_COUNT:-0}" "AI review comment" "AI review comments")."
             elif [ "$(num_or_zero "${AI_APPROVALS:-}")" != "0" ]; then
               FACTS="${GREEN_WORDING}. The AI reviewer approved this PR and raised no new defects."
+              # The only ready branch: every non-ignored check green (an
+              # ignored scan may fail) and the AI reviewer approved. A STOP
+              # or a failed read below clears it through EMOJI.
+              QA_READY=1
             elif [ "${AI_REVIEWS_REPLIED:-}" = "1" ]; then
               FACTS="${GREEN_WORDING}. Replied on the PR to $(plural "${AI_REVIEWS_REPLIED_COUNT:-0}" "AI review comment" "AI review comments")."
             elif [ "${AI_READ:-}" = "1" ]; then
@@ -4526,6 +4553,8 @@ jobs:
               HEAD_SLACK="Could not read ${READ_WHAT} on ${PR_SLACK}${ISSUE_OF}, so Forge stopped revising."
               HEAD_MD="Could not read ${READ_WHAT} on #${PR_NUM}, so Forge stopped revising."
             fi
+            # Ready for QA only if the completion still ends as a success.
+            [ "$EMOJI" = "✅" ] || QA_READY=0
             BODY=$(printf '🔨 %s\n\n%s\nTook %s.' "$HEAD_MD" "${DETAILS_MD:+$DETAILS_MD$NL}" "$TOOK")
             if [ "$EMOJI" = "✅" ]; then
               SLACK_TEXT=$(printf '%s%s\n%sTook %s.' "$WHO" "$HEAD_SLACK" "${DETAILS_SLACK:+$DETAILS_SLACK$NL}" "$TOOK")
@@ -4621,6 +4650,19 @@ jobs:
           # this run finished if the label edit below fails. It goes last:
           # pr-text reads only a marker that ends the comment, so one in the
           # log tail above can't stand in for it.
+          # The forge-qa marker goes just before it, on a Slack-thread run
+          # that reported on a PR (forge-agent#411):
+          # <!-- forge-qa: ready=1|0 pr=<N> head=<40-hex sha> -->. ready=1
+          # means all non-ignored checks green and the AI reviewer approved
+          # that head, with no stop or failed read. Built only from checked
+          # values; with the PR number or head unknown there is no marker.
+          [ "$QA_READY" = "1" ] || QA_READY=0
+          if [ "$QA_MARK" = "1" ] && [ "$QA_THREAD" = "1" ] \
+            && [[ "$PR_NUM" =~ ^[1-9][0-9]{0,8}$ ]] \
+            && [ "${PR_URL:-}" = "https://github.com/${GITHUB_REPOSITORY}/pull/${PR_NUM}" ] \
+            && [[ "$QA_HEAD" =~ ^[0-9a-f]{40}$ ]]; then
+            BODY=$(printf '%s\n\n<!-- forge-qa: ready=%s pr=%s head=%s -->' "$BODY" "$QA_READY" "$PR_NUM" "$QA_HEAD")
+          fi
           if [[ "${GITHUB_RUN_ID:-}" =~ ^[0-9]+$ ]]; then
             BODY=$(printf '%s\n\n<!-- forge-run: %s -->' "$BODY" "$GITHUB_RUN_ID")
           fi

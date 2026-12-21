@@ -74,6 +74,8 @@ The engine moved from `deriv-com/spec-to-pr` to [`deriv-com/forge-agent`](https:
 
 The engine and the target repo's toolchain run on `node_version`, which defaults to the Node the engine release names; the job stops early, before any install, if `node_version` doesn't satisfy the engine's `engines.node`.
 
+On a run started from a Slack thread that ends with a report on a PR (opened, revised, checked or branch-updated), the Report comment on the issue carries `<!-- forge-qa: ready=1|0 pr=<N> head=<40-hex sha> -->` just before the closing `<!-- forge-run: <run id> -->` marker. forge-agent reads it to decide when to ask for QA ([forge-agent#411](https://github.com/deriv-com/forge-agent/issues/411)). `ready=1` means every non-ignored check was green and the AI reviewer approved that head, with no stop or failed read. Label-triggered runs, runs that committed nothing ("Nothing was committed"), and runs whose PR number or head SHA is unknown get no marker.
+
 ### App info (version stamp)
 
 [`generate_app_info`](.github/actions/generate_app_info/) creates or updates an

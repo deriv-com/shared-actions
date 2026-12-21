@@ -1217,7 +1217,10 @@ case "$args" in
   "api repos/o/r/pulls?state=open&sort=created&direction=desc&per_page=9 --jq "*)
     if [ -f "$S/pulls.json" ]; then jq -c "${@: -1}" "$S/pulls.json"; else echo '[]'; fi ;;
   "pr view https://github.com/o/r/pull/7 --json headRefOid --jq .headRefOid")
-    if [ -f "$S/head_fail_all" ]; then echo "gh: Bad Gateway (HTTP 502)" >&2; exit 1
+    # head_seq: one head per read, first line first (a push between reads).
+    if [ -s "$S/head_seq" ]; then
+      head -1 "$S/head_seq"; tail -n +2 "$S/head_seq" > "$S/head_seq.next"; mv "$S/head_seq.next" "$S/head_seq"
+    elif [ -f "$S/head_fail_all" ]; then echo "gh: Bad Gateway (HTTP 502)" >&2; exit 1
     elif [ -f "$S/head_override" ]; then cat "$S/head_override"
     elif [ ! -f "$S/dstp_ran" ]; then head -c 40 /dev/zero | tr '\0' 'a'; echo
     elif [ -f "$S/head_fail" ]; then exit 1
@@ -2972,6 +2975,83 @@ echo pr_text > "$C/command"
 run_case "$C"
 check '[ "$(cat "$C/run.rc")" != 0 ] && has "$C/run.log" "::error::Unknown command. \"Check the command\" should have stopped this run" && ! has "$C/run.log" "pr_text" && [ ! -f "$C/dstp_ran" ]' \
   "Run Forge refuses an unknown command, without printing it, and never runs dstp as auto"
+
+# --- the forge-qa marker (forge-agent#411) ----------------------------------
+# A Slack-thread run that reports on a PR ends its issue comment with
+# <!-- forge-qa: ready=1|0 pr=<N> head=<sha> --> and then the forge-run
+# marker. ready=1 only where the completion says the AI reviewer approved,
+# with every non-ignored check green, and the run still ends as a success.
+qa_case() {  # qa_case <name> <setup command> <VAR=value...>  -> prints the case dir
+  local c; c=$(new_case "$1"); local setup="$2"; shift 2
+  (cd "$c" && eval "$setup")
+  step_script "Report outcome" "$c" > "$c/report.sh"
+  env -i IGNORED_SCAN_JQ="$IGNORED_SCAN_JQ" IGNORED_CHECKS_RE="$IGNORED_CHECKS_RE" PATH="$FAKE_BIN:$PATH" HOME="$c/home" FAKE_STATE="$c" \
+    GITHUB_REPOSITORY=o/r GITHUB_RUN_ID=1 ISSUE_NUMBER=1213 ISSUE_URL=https://github.com/o/r/issues/1213 \
+    GH_TOKEN=ghs_faketoken RUN_URL=https://github.com/o/r/actions/runs/1 COMMENT_ID=55 \
+    OUTCOME=success FORGE_COMMAND=revise PUSHED=1 PR_URL=https://github.com/o/r/pull/7 \
+    'UNRELATED_CHECKS=["lint"]' AI_READ=1 AI_APPROVALS=1 ENGINE_SHA=0123456789abcdef0123456789abcdef01234567 \
+    SLACK_CHANNEL=C1 SLACK_THREAD_TS=1.1 SLACK_BOT_TOKEN=xoxb-fake SLACK_MENTION_TS=3.3 \
+    "$@" bash -e "$c/report.sh" > "$c/report.log" 2>&1 || true
+  printf '%s' "$c"
+}
+# qa_body <case dir>: the issue comment body Report PATCHed.
+qa_body() {
+  awk '/^api --method PATCH repos\/o\/r\/issues\/comments\/55 / {f=1; sub(/.* -f body=/, "")} f {print} f && / --silent$/ {exit}' "$1/gh.log" | sed 's/ --silent$//'
+}
+qa_marker() { qa_body "$1" | grep -E '^<!-- forge-qa:' || true; }
+A40=$(sha_of a)
+B40=$(sha_of b)
+
+C=$(qa_case qa_ready ':')
+QA_BODY=$(qa_body "$C")
+check '[ "$(qa_marker "$C")" = "<!-- forge-qa: ready=1 pr=7 head=$A40 -->" ] && [[ "$(completion_of "$C")" == *"All non-ignored checks are green. The AI reviewer approved this PR"* ]]' \
+  "qa: an approved PR whose only failures are ignored scans is marked ready=1 with its number and full head (got $(qa_marker "$C"))"
+check '[ "$(printf "%s\n" "$QA_BODY" | tail -1)" = "<!-- forge-run: 1 -->" ] && [ "$(printf "%s\n" "$QA_BODY" | tail -3 | head -1)" = "<!-- forge-qa: ready=1 pr=7 head=$A40 -->" ] && [ "$(printf "%s\n" "$QA_BODY" | grep -c "forge-qa")" = 1 ] && printf "%s\n" "$QA_BODY" | grep -q "^<sub>Engine: forge"' \
+  "qa: the marker sits just before the forge-run marker, which stays last, after the engine line"
+check '[ "$(grep -cxF "pr view https://github.com/o/r/pull/7 --json headRefOid --jq .headRefOid" "$C/gh.log")" = 2 ] && awk "/headRefOid/ {h++} /^pr checks / && h == 1 {ok=1} END {exit ok ? 0 : 1}" "$C/gh.log"' \
+  "qa: Report reads the head once before and once after its checks read"
+
+C=$(qa_case qa_all_green "printf 'E2E\tpass\t4s\thttps://x/1\t\ntest\tpass\t4m\thttps://x/4\t\n' > pr_checks.txt" 'UNRELATED_CHECKS=[]')
+check '[ "$(qa_marker "$C")" = "<!-- forge-qa: ready=1 pr=7 head=$A40 -->" ] && [[ "$(completion_of "$C")" == *"All CI is green. The AI reviewer approved this PR"* ]]' \
+  "qa: All CI is green with an approval is ready=1 too (got $(qa_marker "$C"))"
+
+C=$(qa_case qa_stop ':' 'DSTP_ERROR=verify was red')
+check '[ "$(qa_marker "$C")" = "<!-- forge-qa: ready=0 pr=7 head=$A40 -->" ] && [[ "$(completion_of "$C")" == *"The AI reviewer approved this PR"* ]]' \
+  "qa: a STOP next to an approval is ready=0 (got $(qa_marker "$C"))"
+C=$(qa_case qa_read_failed ':' 'READ_FAILED=the head commit')
+check '[ "$(qa_marker "$C")" = "<!-- forge-qa: ready=0 pr=7 head=$A40 -->" ]' \
+  "qa: a failed read is ready=0 (got $(qa_marker "$C"))"
+C=$(qa_case qa_ci_failing ':' 'UNRELATED_CHECKS=[]')
+check '[ "$(qa_marker "$C")" = "<!-- forge-qa: ready=0 pr=7 head=$A40 -->" ]' \
+  "qa: a failing non-ignored check is ready=0 (got $(qa_marker "$C"))"
+C=$(qa_case qa_no_approval ':' AI_APPROVALS=0)
+check '[ "$(qa_marker "$C")" = "<!-- forge-qa: ready=0 pr=7 head=$A40 -->" ]' \
+  "qa: green CI without an AI approval is ready=0 (got $(qa_marker "$C"))"
+C=$(qa_case qa_threads_left ':' THREADS_REMAINING=1)
+check '[ "$(qa_marker "$C")" = "<!-- forge-qa: ready=0 pr=7 head=$A40 -->" ]' \
+  "qa: an unaddressed human thread is ready=0 (got $(qa_marker "$C"))"
+C=$(qa_case qa_update ':' FORGE_COMMAND=update "PR_HEAD_SHA=$A40")
+check '[ "$(qa_marker "$C")" = "<!-- forge-qa: ready=0 pr=7 head=$A40 -->" ]' \
+  "qa: a conflicts-only update is marked, never ready (got $(qa_marker "$C"))"
+
+C=$(qa_case qa_label_run ':' SLACK_CHANNEL= SLACK_THREAD_TS=)
+check '[ -z "$(qa_marker "$C")" ] && ! grep -q headRefOid "$C/gh.log" && qa_body "$C" | tail -1 | grep -qxF "<!-- forge-run: 1 -->"' \
+  "qa: a run with no Slack thread gets no marker and reads no head"
+C=$(qa_case qa_no_pr ':' PR_URL=)
+check '[ -z "$(qa_marker "$C")" ] && ! grep -q headRefOid "$C/gh.log"' "qa: a run with no PR gets no marker"
+C=$(qa_case qa_no_change ':' NO_CHANGE=1)
+check '[ -z "$(qa_marker "$C")" ]' "qa: a run that committed nothing gets no marker"
+C=$(qa_case qa_head_moved "printf '%s\n%s\n' $A40 $B40 > head_seq")
+check '[ -z "$(qa_marker "$C")" ]' "qa: a head that moved during the checks read gives no marker"
+C=$(qa_case qa_head_unread 'touch head_fail_all')
+check '[ -z "$(qa_marker "$C")" ]' "qa: an unreadable head gives no marker"
+i=0
+for bad in "${A40:0:39}" "$(sha_of A)" "${A40:0:39}g" "$A40 -->"; do
+  i=$((i + 1))
+  C=$(qa_case "qa_head_bad_$i" "printf '%s\n' '$bad' > head_override")
+  check '[ -z "$(qa_marker "$C")" ] && [ "$(qa_body "$C" | grep -c "<!--")" = 1 ]' \
+    "qa: a head that is not 40 lowercase hex gives no marker (head '$bad')"
+done
 
 if [[ "$fail" -ne 0 ]]; then
   echo "❌ forge.yml contract test failed"
