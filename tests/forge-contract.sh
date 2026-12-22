@@ -504,6 +504,9 @@ check 'awk "/^      ai_reviews_only:/{f=1} f && /default:/{print; exit}" "$WF" |
   "ai_reviews_only defaults to false so existing callers keep every item in scope"
 check 'grep -q "AI_REVIEWS_ONLY: \${{ inputs.ai_reviews_only }}" "$WF" && grep -q ".threads = \[\] | .comments = \[\] | .reviews = \[\] | .slack = \[\] | .checks = \[\]" "$WF"' \
   "ai_reviews_only makes build_items drop every non-AI category"
+REPORT_BODY=$(step_body "Report outcome")
+check 'grep -qxF "          AI_REVIEWS_ONLY: \${{ inputs.ai_reviews_only }}" <<< "$REPORT_BODY"' \
+  "qa: Report's env maps AI_REVIEWS_ONLY from the ai_reviews_only input"
 check 'grep -q "AI-reviews-only run: leaving the watermark where it is" "$WF"' \
   "an AI-reviews-only run never advances the watermark past human items"
 check 'awk "/AI-reviews-only run: leaving the watermark/{f=1} f && /ai_reviews_remaining=0/{print; exit}" "$WF" | grep -q "ai_reviews_remaining=0"' \
@@ -2414,7 +2417,9 @@ check '[ "$(wc -l < "$C/git_commits.jsonl" | tr -d " ")" = 1 ] && grep -q "^revi
 check '[ "$(grep "^human_items_held=" "$C/out" | tail -1)" = "human_items_held=1" ] && [ "$(grep "^slack_requests_remaining=" "$C/out" | tail -1)" = "slack_requests_remaining=0" ] && [ "$(qa_marker "$C")" = "<!-- forge-qa: ready=0 pr=7 head=$(sha_of d) -->" ]' \
   "qa: an approved AI-reviews-only run with a held-back Slack request is ready=0 (got $(qa_marker "$C"))"
 
-# The same run with no human item open is ready for QA.
+# The same run with no human item open is ready for QA. There is no
+# forge-slack-revise comment: forge-agent posts none before an
+# AI-reviews-only dispatch (forge-agent#415).
 C=$(quiet_case ai_only_clean)
 echo true > "$C/ai_reviews_only"
 jq --argjson r "$(claude_review 7500 a request-changes 2026-10-28T10:00:00Z 2026-10-28T10:01:00Z "$TITLE_FINDING")" \
@@ -2425,6 +2430,25 @@ model_reply "$C/model_reply.txt" "$(reply_items ai:7500:finding:0 fixed "Rewrote
 run_case "$C"
 check '[ "$(cat "$C/run.rc")" = 0 ] && [ ! -s "$C/unhandled.log" ] && [ "$(grep "^human_items_held=" "$C/out" | tail -1)" = "human_items_held=0" ] && [ "$(qa_marker "$C")" = "<!-- forge-qa: ready=1 pr=7 head=$(sha_of d) -->" ]' \
   "qa: an approved AI-reviews-only run with no human item open is ready=1 (got $(qa_marker "$C"))"
+
+# An AI-reviews-only run still leaves out a check that also fails on the
+# base: build_items keeps the dropped checks as .held_checks, and the
+# base-failing and environmental lists come from them.
+C=$(quiet_case ai_only_base_failing)
+echo true > "$C/ai_reviews_only"
+jq --argjson r "$(claude_review 7500 a request-changes 2026-10-28T10:00:00Z 2026-10-28T10:01:00Z "$TITLE_FINDING")" \
+  '. + [$r]' "$C/pr_comments.json" > "$C/x" && mv "$C/x" "$C/pr_comments.json"
+jq '.statusCheckRollup += [{"__typename": "CheckRun", "name": "lint", "status": "COMPLETED", "conclusion": "FAILURE", "detailsUrl": "https://github.com/o/r/actions/runs/1/job/555"}]' \
+  "$C/rollup.json" > "$C/x" && mv "$C/x" "$C/rollup.json"
+cp "$C/rollup.json" "$C/rollup_after.json"
+printf 'lint\tfail\t9s\thttps://x/2\t\n' >> "$C/pr_checks.txt"
+jq -n '{total_count: 2, check_runs: [{name: "lint", status: "completed", conclusion: "failure"}, {name: "test", status: "completed", conclusion: "success"}]}' > "$C/base_checks.json"
+printf 'map(select(.id != 7500)) + [%s]\n' "$(claude_review 7501 d approve 2026-10-28T11:00:00Z 2026-10-28T11:02:00Z)" > "$C/on_ref_1.jq"
+touch "$C/dstp_no_change"
+model_reply "$C/model_reply.txt" "$(reply_items ai:7500:finding:0 fixed "Rewrote the PR title and description to say the Closed tab no longer shows a period total, which is what the latest commit does" "$NEW_TITLE" "$NEW_BODY")"
+run_case "$C"
+check '[ "$(cat "$C/run.rc")" = 0 ] && [ ! -s "$C/unhandled.log" ] && [ "$(grep "^unrelated_checks=" "$C/out" | tail -1)" = "unrelated_checks=[\"lint\"]" ] && [ "$(qa_marker "$C")" = "<!-- forge-qa: ready=1 pr=7 head=$(sha_of d) -->" ]' \
+  "qa: an approved AI-reviews-only run whose only failing check also fails on the base is ready=1 (got $(qa_marker "$C"))"
 
 # --- a verdict Forge could not read is never clean (#196) -------------------
 # review_gate reads the PR comments, and the head when it has none, once a

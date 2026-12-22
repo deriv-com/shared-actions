@@ -2613,9 +2613,12 @@ jobs:
             # this run was asked to cover. .held counts the human items it
             # drops (threads, PR comments, review summaries, Slack requests),
             # so Report never calls the PR ready while one is still open.
+            # .held_checks keeps the dropped checks, so the base-failing and
+            # environmental lists Report skips are still written.
             if [ "${AI_REVIEWS_ONLY:-false}" = "true" ]; then
               tmp=$(mktemp)
               jq '.held = ((.threads + .comments + .reviews + .slack) | length)
+                  | .held_checks = .checks
                   | .threads = [] | .comments = [] | .reviews = [] | .slack = [] | .checks = []
                   | .refs = [ .refs[] | select(.kind == "ai" or .kind == "ai-finding" or .kind == "ai-nit") ]' \
                 "$dest" > "$tmp" && mv "$tmp" "$dest"
@@ -3458,11 +3461,13 @@ jobs:
               echo "human_items_held=$(jq '.held // 0' "$ITEMS_FILE")" >> "$GITHUB_OUTPUT"
               HUMAN_N=$(jq '(.comments + .reviews) | length' "$ITEMS_FILE")
               OURS_N=$(jq '[.checks[] | select(.base != "failing" and .base != "environmental")] | length' "$ITEMS_FILE")
+              # .held_checks: the checks an AI-reviews-only run dropped, so
+              # Report still skips the ones that also fail on the base.
               {
-                echo "unrelated_checks=$(jq -c '[.checks[] | select(.base == "failing") | .name]' "$ITEMS_FILE")"
-                echo "environmental_checks=$(jq -c '[.checks[] | select(.base == "environmental") | {name, sampled: (.sampled // 0), sample_failing: (.sample_failing // 0)}]' "$ITEMS_FILE")"
-                echo "unbased_checks=$(jq -c '[.checks[] | select(.base == "none") | .name]' "$ITEMS_FILE")"
-                echo "base_ref=$(jq -r '[.checks[].base_ref] | first // ""' "$ITEMS_FILE")"
+                echo "unrelated_checks=$(jq -c '[(.held_checks // .checks)[] | select(.base == "failing") | .name]' "$ITEMS_FILE")"
+                echo "environmental_checks=$(jq -c '[(.held_checks // .checks)[] | select(.base == "environmental") | {name, sampled: (.sampled // 0), sample_failing: (.sample_failing // 0)}]' "$ITEMS_FILE")"
+                echo "unbased_checks=$(jq -c '[(.held_checks // .checks)[] | select(.base == "none") | .name]' "$ITEMS_FILE")"
+                echo "base_ref=$(jq -r '[(.held_checks // .checks)[].base_ref] | first // ""' "$ITEMS_FILE")"
               } >> "$GITHUB_OUTPUT"
               if [ "$OURS_N" = "0" ] && [ "$FINDINGS" = "0" ] && [ "$SLACK_N" = "0" ] && [ "$THREAD_N" = "0" ] && [ "$HUMAN_N" = "0" ]; then
                 # Nothing actionable yet is not the same as done: checks or
