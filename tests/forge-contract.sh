@@ -504,6 +504,9 @@ check 'awk "/^      ai_reviews_only:/{f=1} f && /default:/{print; exit}" "$WF" |
   "ai_reviews_only defaults to false so existing callers keep every item in scope"
 check 'grep -q "AI_REVIEWS_ONLY: \${{ inputs.ai_reviews_only }}" "$WF" && grep -q ".threads = \[\] | .comments = \[\] | .reviews = \[\] | .slack = \[\] | .checks = \[\]" "$WF"' \
   "ai_reviews_only makes build_items drop every non-AI category"
+REPORT_BODY=$(step_body "Report outcome")
+check 'grep -qxF "          AI_REVIEWS_ONLY: \${{ inputs.ai_reviews_only }}" <<< "$REPORT_BODY"' \
+  "qa: Report's env maps AI_REVIEWS_ONLY from the ai_reviews_only input"
 check 'grep -q "AI-reviews-only run: leaving the watermark where it is" "$WF"' \
   "an AI-reviews-only run never advances the watermark past human items"
 check 'awk "/AI-reviews-only run: leaving the watermark/{f=1} f && /ai_reviews_remaining=0/{print; exit}" "$WF" | grep -q "ai_reviews_remaining=0"' \
@@ -1217,7 +1220,10 @@ case "$args" in
   "api repos/o/r/pulls?state=open&sort=created&direction=desc&per_page=9 --jq "*)
     if [ -f "$S/pulls.json" ]; then jq -c "${@: -1}" "$S/pulls.json"; else echo '[]'; fi ;;
   "pr view https://github.com/o/r/pull/7 --json headRefOid --jq .headRefOid")
-    if [ -f "$S/head_fail_all" ]; then echo "gh: Bad Gateway (HTTP 502)" >&2; exit 1
+    # head_seq: one head per read, first line first (a push between reads).
+    if [ -s "$S/head_seq" ]; then
+      head -1 "$S/head_seq"; tail -n +2 "$S/head_seq" > "$S/head_seq.next"; mv "$S/head_seq.next" "$S/head_seq"
+    elif [ -f "$S/head_fail_all" ]; then echo "gh: Bad Gateway (HTTP 502)" >&2; exit 1
     elif [ -f "$S/head_override" ]; then cat "$S/head_override"
     elif [ ! -f "$S/dstp_ran" ]; then head -c 40 /dev/zero | tr '\0' 'a'; echo
     elif [ -f "$S/head_fail" ]; then exit 1
@@ -1503,6 +1509,7 @@ run_case() {  # run_case <case dir>
     GITHUB_REPOSITORY=o/r ISSUE_NUMBER="$num" ISSUE_URL="https://github.com/o/r/issues/$num" \
     PR_NUMBER="$(cat "$c/pr_number" 2>/dev/null || true)" \
     GH_TOKEN=ghs_faketoken COMMENT_ID=55 OUTCOME=success FORGE_COMMAND="$cmd" \
+    AI_REVIEWS_ONLY="$(cat "$c/ai_reviews_only" 2>/dev/null || echo false)" \
     SLACK_CHANNEL=C1 SLACK_THREAD_TS=1.1 SLACK_BOT_TOKEN=xoxb-fake SLACK_MENTION_TS=3.3 \
     RUN_URL=https://github.com/o/r/actions/runs/1 \
     "${renv[@]}" PR_URL=https://github.com/o/r/pull/7 \
@@ -1513,6 +1520,13 @@ run_case() {  # run_case <case dir>
   jq -rs '[.[] | select(.url | endswith("chat.update")) | .p.text] | last // ""' "$c/slack.jsonl" > "$c/quiet.txt" 2>/dev/null || true
 }
 has() { grep -qF -- "$2" "$1"; }
+# The forge-qa marker helpers (forge-agent#411), used by run_case checks too.
+# qa_body <case dir>: the issue comment body Report PATCHed.
+qa_body() {
+  awk '/^api --method PATCH repos\/o\/r\/issues\/comments\/55 / {f=1; sub(/.* -f body=/, "")} f {print} f && / --silent$/ {exit}' "$1/gh.log" | sed 's/ --silent$//'
+}
+qa_marker() { local b; b=$(qa_body "$1"); grep -E '^<!-- forge-qa:' <<< "$b" || true; }
+qa_heads() { grep -cxF "pr view https://github.com/o/r/pull/7 --json headRefOid --jq .headRefOid" "$1/gh.log" || true; }
 reply_for() { jq -r --arg id "$2" 'select(.id == $id) | .body' "$1/replies.jsonl"; }
 reactions() {  # reactions <case dir> <add|remove>  -> comma-joined emoji names
   jq -rs --arg m "reactions.$2" '[.[] | select(.url | endswith($m)) | .p.name] | join(",")' "$1/slack.jsonl" 2>/dev/null || true
@@ -2398,6 +2412,43 @@ check '[ "$(cat "$C/run.rc")" = 0 ] && [ ! -s "$C/unhandled.log" ] && [ "$(cat "
   "an AI-reviews-only run works only the AI review"
 check '[ "$(wc -l < "$C/git_commits.jsonl" | tr -d " ")" = 1 ] && grep -q "^review_state=approved$" "$C/out" && ! grep "POST" "$C/gh.log" | grep -q "forge-revise-instructions"' \
   "an AI-reviews-only run asks for a fresh review and reads the approval, without moving the watermark"
+# End to end: the Slack request this run left out is still open, so the
+# approved head is not ready for QA.
+check '[ "$(grep "^human_items_held=" "$C/out" | tail -1)" = "human_items_held=1" ] && [ "$(grep "^slack_requests_remaining=" "$C/out" | tail -1)" = "slack_requests_remaining=0" ] && [ "$(qa_marker "$C")" = "<!-- forge-qa: ready=0 pr=7 head=$(sha_of d) -->" ]' \
+  "qa: an approved AI-reviews-only run with a held-back Slack request is ready=0 (got $(qa_marker "$C"))"
+
+# The same run with no human item open is ready for QA. There is no
+# forge-slack-revise comment: forge-agent posts none before an
+# AI-reviews-only dispatch (forge-agent#415).
+C=$(quiet_case ai_only_clean)
+echo true > "$C/ai_reviews_only"
+jq --argjson r "$(claude_review 7500 a request-changes 2026-10-28T10:00:00Z 2026-10-28T10:01:00Z "$TITLE_FINDING")" \
+  '. + [$r]' "$C/pr_comments.json" > "$C/x" && mv "$C/x" "$C/pr_comments.json"
+printf 'map(select(.id != 7500)) + [%s]\n' "$(claude_review 7501 d approve 2026-10-28T11:00:00Z 2026-10-28T11:02:00Z)" > "$C/on_ref_1.jq"
+touch "$C/dstp_no_change"
+model_reply "$C/model_reply.txt" "$(reply_items ai:7500:finding:0 fixed "Rewrote the PR title and description to say the Closed tab no longer shows a period total, which is what the latest commit does" "$NEW_TITLE" "$NEW_BODY")"
+run_case "$C"
+check '[ "$(cat "$C/run.rc")" = 0 ] && [ ! -s "$C/unhandled.log" ] && [ "$(grep "^human_items_held=" "$C/out" | tail -1)" = "human_items_held=0" ] && [ "$(qa_marker "$C")" = "<!-- forge-qa: ready=1 pr=7 head=$(sha_of d) -->" ]' \
+  "qa: an approved AI-reviews-only run with no human item open is ready=1 (got $(qa_marker "$C"))"
+
+# An AI-reviews-only run still leaves out a check that also fails on the
+# base: build_items keeps the dropped checks as .held_checks, and the
+# base-failing and environmental lists come from them.
+C=$(quiet_case ai_only_base_failing)
+echo true > "$C/ai_reviews_only"
+jq --argjson r "$(claude_review 7500 a request-changes 2026-10-28T10:00:00Z 2026-10-28T10:01:00Z "$TITLE_FINDING")" \
+  '. + [$r]' "$C/pr_comments.json" > "$C/x" && mv "$C/x" "$C/pr_comments.json"
+jq '.statusCheckRollup += [{"__typename": "CheckRun", "name": "lint", "status": "COMPLETED", "conclusion": "FAILURE", "detailsUrl": "https://github.com/o/r/actions/runs/1/job/555"}]' \
+  "$C/rollup.json" > "$C/x" && mv "$C/x" "$C/rollup.json"
+cp "$C/rollup.json" "$C/rollup_after.json"
+printf 'lint\tfail\t9s\thttps://x/2\t\n' >> "$C/pr_checks.txt"
+jq -n '{total_count: 2, check_runs: [{name: "lint", status: "completed", conclusion: "failure"}, {name: "test", status: "completed", conclusion: "success"}]}' > "$C/base_checks.json"
+printf 'map(select(.id != 7500)) + [%s]\n' "$(claude_review 7501 d approve 2026-10-28T11:00:00Z 2026-10-28T11:02:00Z)" > "$C/on_ref_1.jq"
+touch "$C/dstp_no_change"
+model_reply "$C/model_reply.txt" "$(reply_items ai:7500:finding:0 fixed "Rewrote the PR title and description to say the Closed tab no longer shows a period total, which is what the latest commit does" "$NEW_TITLE" "$NEW_BODY")"
+run_case "$C"
+check '[ "$(cat "$C/run.rc")" = 0 ] && [ ! -s "$C/unhandled.log" ] && [ "$(grep "^unrelated_checks=" "$C/out" | tail -1)" = "unrelated_checks=[\"lint\"]" ] && [ "$(qa_marker "$C")" = "<!-- forge-qa: ready=1 pr=7 head=$(sha_of d) -->" ]' \
+  "qa: an approved AI-reviews-only run whose only failing check also fails on the base is ready=1 (got $(qa_marker "$C"))"
 
 # --- a verdict Forge could not read is never clean (#196) -------------------
 # review_gate reads the PR comments, and the head when it has none, once a
@@ -2426,6 +2477,8 @@ echo 2 > "$C/comments_fail_from"
 run_case "$C"
 check '[ "$(cat "$C/run.rc")" = 0 ] && [ ! -s "$C/unhandled.log" ] && grep -qxF "read_failed=$VERDICT_UNREAD" "$C/out" && grep -q "^revise_trouble=1$" "$C/out" && grep -q "^review_state=unread$" "$C/out"' \
   "a failed comments read at the gate is reported as unread, not as no verdict"
+check '! grep -q "^review_head=" "$C/out"' \
+  "an unread verdict outputs no judged head"
 check '! has "$C/run.log" "and nothing left to address" && ! grep "POST" "$C/gh.log" | grep -q "forge-revise-instructions" && [ "$(grep -cx 60 "$C/sleep.log")" = 4 ]' \
   "the run is not called clean, posts no approval watermark, and gave up after 5 tries 60s apart"
 check 'has "$C/completion.txt" "Could not read $VERDICT_UNREAD on" && ! has "$C/completion.txt" "approved" && ! has "$C/completion.txt" "reported no remaining issues" && [ "$(cat "$C/quiet.txt")" = "⚠️ Could not read $VERDICT_UNREAD" ] && [ "$(reactions "$C" add)" = warning ]' \
@@ -2594,6 +2647,14 @@ jq --argjson r "$(still_open_review 7960 a 2026-10-23T15:00:00Z 2026-10-23T15:01
 run_case "$C"
 check '[ "$(cat "$C/run.rc")" = 0 ] && [ ! -s "$C/unhandled.log" ] && [ ! -f "$C/dstp_count" ] && grep -q "^review_state=approved$" "$C/out" && ! has "$C/run.log" "An AI review finished after this round read the PR"' \
   "an approval an earlier run answered ends the loop with no extra round"
+check 'grep -qxF "review_head=$(sha_of a)" "$C/out"' \
+  "Run Forge outputs the head its review gate judged, for the forge-qa marker"
+# End to end: Report gets review_state and review_head through the step's
+# real env block. The approval sits before this run's watermark, so no read
+# counts it as a clean approval (Report's last ai_approvals is 0), and the
+# judged head still counts.
+check '[ "$(grep "^ai_approvals=" "$C/out" | tail -1)" = "ai_approvals=0" ] && [ "$(qa_marker "$C")" = "<!-- forge-qa: ready=1 pr=7 head=$(sha_of a) -->" ]' \
+  "qa: an approved, green run reads review_head through the outputs and is marked ready=1 (got $(qa_marker "$C"))"
 
 check '! grep -q "unanswered_head_review" "$WF"' \
   "one rule decides which late review is read again: the round's own read"
@@ -2972,6 +3033,155 @@ echo pr_text > "$C/command"
 run_case "$C"
 check '[ "$(cat "$C/run.rc")" != 0 ] && has "$C/run.log" "::error::Unknown command. \"Check the command\" should have stopped this run" && ! has "$C/run.log" "pr_text" && [ ! -f "$C/dstp_ran" ]' \
   "Run Forge refuses an unknown command, without printing it, and never runs dstp as auto"
+
+# --- the forge-qa marker (forge-agent#411) ----------------------------------
+# A Slack-thread run that reports on a PR ends its issue comment with
+# <!-- forge-qa: ready=1|0 pr=<N> head=<sha> --> and then the forge-run
+# marker. ready=1 only where the completion says the PR is ready, the run
+# finished cleanly, and Run Forge's review gate judged the AI reviews of the
+# head Report read as approved.
+qa_case() {  # qa_case <name> <setup command> <VAR=value...>  -> prints the case dir
+  local c; c=$(new_case "$1"); local setup="$2"; shift 2
+  (cd "$c" && eval "$setup")
+  step_script "Report outcome" "$c" > "$c/report.sh"
+  env -i IGNORED_SCAN_JQ="$IGNORED_SCAN_JQ" IGNORED_CHECKS_RE="$IGNORED_CHECKS_RE" PATH="$FAKE_BIN:$PATH" HOME="$c/home" FAKE_STATE="$c" \
+    GITHUB_REPOSITORY=o/r GITHUB_RUN_ID=1 ISSUE_NUMBER=1213 ISSUE_URL=https://github.com/o/r/issues/1213 \
+    GH_TOKEN=ghs_faketoken RUN_URL=https://github.com/o/r/actions/runs/1 COMMENT_ID=55 \
+    OUTCOME=success FORGE_COMMAND=revise PUSHED=1 PR_URL=https://github.com/o/r/pull/7 \
+    'UNRELATED_CHECKS=["lint"]' AI_READ=1 AI_APPROVALS=1 ENGINE_SHA=0123456789abcdef0123456789abcdef01234567 \
+    REVIEW_STATE=approved REVIEW_HEAD="$A40" \
+    SLACK_CHANNEL=C1 SLACK_THREAD_TS=1.1 SLACK_BOT_TOKEN=xoxb-fake SLACK_MENTION_TS=3.3 \
+    "$@" bash -e "$c/report.sh" > "$c/report.log" 2>&1 || true
+  printf '%s' "$c"
+}
+A40=$(sha_of a)
+B40=$(sha_of b)
+QA_SCAN_ONLY="printf 'E2E\tpass\t4s\thttps://x/1\t\nTrivy SCA\tfail\t1s\thttps://x/3\t\ntest\tpass\t4m\thttps://x/4\t\n' > pr_checks.txt"
+QA_ALL_GREEN="printf 'E2E\tpass\t4s\thttps://x/1\t\ntest\tpass\t4m\thttps://x/4\t\n' > pr_checks.txt"
+
+C=$(qa_case qa_ready "$QA_SCAN_ONLY" 'UNRELATED_CHECKS=[]')
+QA_BODY=$(qa_body "$C")
+check '[ "$(qa_marker "$C")" = "<!-- forge-qa: ready=1 pr=7 head=$A40 -->" ] && [[ "$(completion_of "$C")" == *"All non-ignored checks are green. The AI reviewer approved this PR"* ]]' \
+  "qa: an approved PR whose only failure is an ignored scan is marked ready=1 with its number and full head (got $(qa_marker "$C"))"
+check '[ "$(tail -5 <<< "$QA_BODY")" = "$(printf "<sub>Engine: forge \`0123456\`</sub>\n\n<!-- forge-qa: ready=1 pr=7 head=%s -->\n\n<!-- forge-run: 1 -->" "$A40")" ] && [ "$(grep -c "forge-qa" <<< "$QA_BODY")" = 1 ]' \
+  "qa: the last lines are the engine line, the forge-qa marker, then the forge-run marker"
+check '[ "$(qa_heads "$C")" = 2 ] && awk "/headRefOid/ {h++} /^pr checks / && h == 1 {ok=1} END {exit ok ? 0 : 1}" "$C/gh.log"' \
+  "qa: Report reads the head once before and once after its checks read"
+C=$(qa_case qa_ready_unrelated ':')
+check '[ "$(qa_marker "$C")" = "<!-- forge-qa: ready=1 pr=7 head=$A40 -->" ]' \
+  "qa: a check that also fails on the base does not block ready=1, as in the completion (got $(qa_marker "$C"))"
+
+C=$(qa_case qa_all_green "$QA_ALL_GREEN" 'UNRELATED_CHECKS=[]')
+check '[ "$(qa_marker "$C")" = "<!-- forge-qa: ready=1 pr=7 head=$A40 -->" ] && [[ "$(completion_of "$C")" == *"All CI is green. The AI reviewer approved this PR"* ]]' \
+  "qa: All CI is green with an approval is ready=1 too (got $(qa_marker "$C"))"
+
+C=$(qa_case qa_stop ':' 'DSTP_ERROR=verify was red')
+check '[ "$(qa_marker "$C")" = "<!-- forge-qa: ready=0 pr=7 head=$A40 -->" ] && [[ "$(completion_of "$C")" == *"The AI reviewer approved this PR"* ]]' \
+  "qa: a STOP next to an approval is ready=0 (got $(qa_marker "$C"))"
+C=$(qa_case qa_read_failed ':' 'READ_FAILED=the head commit')
+check '[ "$(qa_marker "$C")" = "<!-- forge-qa: ready=0 pr=7 head=$A40 -->" ]' \
+  "qa: a failed read is ready=0 (got $(qa_marker "$C"))"
+C=$(qa_case qa_revise_trouble ':' REVISE_TROUBLE=1)
+check '[ "$(qa_marker "$C")" = "<!-- forge-qa: ready=0 pr=7 head=$A40 -->" ] && [[ "$(completion_of "$C")" == *"The AI reviewer approved this PR"* ]]' \
+  "qa: revise trouble next to an approval is ready=0 (got $(qa_marker "$C"))"
+C=$(qa_case qa_failed_outcome ':' OUTCOME=failure)
+check '[ "$(qa_marker "$C")" = "<!-- forge-qa: ready=0 pr=7 head=$A40 -->" ]' \
+  "qa: a failed run that already has a PR URL is marked ready=0 (got $(qa_marker "$C"))"
+C=$(qa_case qa_cancelled ':' OUTCOME=cancelled)
+check '[ "$(qa_marker "$C")" = "<!-- forge-qa: ready=0 pr=7 head=$A40 -->" ]' \
+  "qa: a cancelled run that already has a PR URL is marked ready=0 (got $(qa_marker "$C"))"
+C=$(qa_case qa_review_other_head ':' "REVIEW_HEAD=$B40")
+check '[ "$(qa_marker "$C")" = "<!-- forge-qa: ready=0 pr=7 head=$A40 -->" ]' \
+  "qa: an approval the review gate judged on another head is ready=0 (got $(qa_marker "$C"))"
+C=$(qa_case qa_review_unjudged ':' REVIEW_STATE= REVIEW_HEAD=)
+check '[ "$(qa_marker "$C")" = "<!-- forge-qa: ready=0 pr=7 head=$A40 -->" ]' \
+  "qa: an approval count with no judged head from the review gate is ready=0 (got $(qa_marker "$C"))"
+C=$(qa_case qa_review_none ':' REVIEW_STATE=none)
+check '[ "$(qa_marker "$C")" = "<!-- forge-qa: ready=0 pr=7 head=$A40 -->" ]' \
+  "qa: a review gate that found no AI review of the head is ready=0 (got $(qa_marker "$C"))"
+C=$(qa_case qa_ci_failing ':' 'UNRELATED_CHECKS=[]')
+check '[ "$(qa_marker "$C")" = "<!-- forge-qa: ready=0 pr=7 head=$A40 -->" ]' \
+  "qa: a failing non-ignored check is ready=0 (got $(qa_marker "$C"))"
+# The gate judged the head approved, but that approval carried a nit Forge
+# declined, so no clean approval is counted (AI_APPROVALS=0). It still
+# counts, in the PR branch and in the no-change branch alike.
+C=$(qa_case qa_approved_declined_nit ':' AI_APPROVALS=0)
+check '[ "$(qa_marker "$C")" = "<!-- forge-qa: ready=1 pr=7 head=$A40 -->" ] && [[ "$(completion_of "$C")" == *"Updated "* ]]' \
+  "qa: a judged approval with a declined nit and green CI is ready=1 on a PR completion (got $(qa_marker "$C"))"
+C=$(qa_case qa_no_change_declined_nit ':' AI_APPROVALS=0 NO_CHANGE=1 PUSHED=)
+check '[ "$(qa_marker "$C")" = "<!-- forge-qa: ready=1 pr=7 head=$A40 -->" ] && [[ "$(completion_of "$C")" == *"Nothing was committed."* ]]' \
+  "qa: the same judged approval is ready=1 on a no-change completion (got $(qa_marker "$C"))"
+# An AI-reviews-only run reports zero threads and Slack requests because it
+# left them out; HUMAN_ITEMS_HELD is the count it held back.
+C=$(qa_case qa_ai_only_held ':' AI_REVIEWS_ONLY=true HUMAN_ITEMS_HELD=1)
+check '[ "$(qa_marker "$C")" = "<!-- forge-qa: ready=0 pr=7 head=$A40 -->" ]' \
+  "qa: an AI-reviews-only run with a human thread held back is ready=0 (got $(qa_marker "$C"))"
+C=$(qa_case qa_ai_only_unread ':' AI_REVIEWS_ONLY=true)
+check '[ "$(qa_marker "$C")" = "<!-- forge-qa: ready=0 pr=7 head=$A40 -->" ]' \
+  "qa: an AI-reviews-only run with no held-back count is ready=0 (got $(qa_marker "$C"))"
+C=$(qa_case qa_ai_only_none_held ':' AI_REVIEWS_ONLY=true HUMAN_ITEMS_HELD=0)
+check '[ "$(qa_marker "$C")" = "<!-- forge-qa: ready=1 pr=7 head=$A40 -->" ]' \
+  "qa: an AI-reviews-only run with no human item held back is ready=1 (got $(qa_marker "$C"))"
+C=$(qa_case qa_ci_cancelled "printf 'E2E\tcancel\t4s\thttps://x/1\t\ntest\tpass\t4m\thttps://x/4\t\n' > pr_checks.txt" 'UNRELATED_CHECKS=[]')
+check '[ "$(qa_marker "$C")" = "<!-- forge-qa: ready=0 pr=7 head=$A40 -->" ] && [[ "$(completion_of "$C")" != *"All CI is green"* ]]' \
+  "qa: a cancelled check is failing, so the completion is not All CI is green and the PR is ready=0 (got $(qa_marker "$C"))"
+C=$(qa_case qa_threads_left ':' THREADS_REMAINING=1)
+check '[ "$(qa_marker "$C")" = "<!-- forge-qa: ready=0 pr=7 head=$A40 -->" ]' \
+  "qa: an unaddressed human thread is ready=0 (got $(qa_marker "$C"))"
+C=$(qa_case qa_update ':' FORGE_COMMAND=update "PR_HEAD_SHA=$A40")
+check '[ "$(qa_marker "$C")" = "<!-- forge-qa: ready=0 pr=7 head=$A40 -->" ]' \
+  "qa: a conflicts-only update is marked, never ready (got $(qa_marker "$C"))"
+
+# A revise that commits nothing still reports on the PR, so it is marked.
+C=$(qa_case qa_no_change_ready ':' NO_CHANGE=1 PUSHED=)
+check '[ "$(qa_marker "$C")" = "<!-- forge-qa: ready=1 pr=7 head=$A40 -->" ] && [[ "$(completion_of "$C")" == *"Nothing was committed."* ]]' \
+  "qa: a no-change run on an approved, green PR is ready=1 (got $(qa_marker "$C"))"
+C=$(qa_case qa_no_change_failing ':' NO_CHANGE=1 PUSHED= 'UNRELATED_CHECKS=[]')
+check '[ "$(qa_marker "$C")" = "<!-- forge-qa: ready=0 pr=7 head=$A40 -->" ]' \
+  "qa: a no-change run with a failing non-ignored check is ready=0 (got $(qa_marker "$C"))"
+C=$(qa_case qa_no_change_read_failed ':' NO_CHANGE=1 PUSHED= 'READ_FAILED=the head commit')
+check '[ "$(qa_marker "$C")" = "<!-- forge-qa: ready=0 pr=7 head=$A40 -->" ]' \
+  "qa: a no-change run with a failed read is ready=0 (got $(qa_marker "$C"))"
+C=$(qa_case qa_no_change_unjudged ':' NO_CHANGE=1 PUSHED= REVIEW_STATE= REVIEW_HEAD=)
+check '[ "$(qa_marker "$C")" = "<!-- forge-qa: ready=0 pr=7 head=$A40 -->" ]' \
+  "qa: a no-change run with no judged approval is ready=0 (got $(qa_marker "$C"))"
+C=$(qa_case qa_no_change_threads ':' NO_CHANGE=1 PUSHED= THREADS_REMAINING=1)
+check '[ "$(qa_marker "$C")" = "<!-- forge-qa: ready=0 pr=7 head=$A40 -->" ]' \
+  "qa: a no-change run with a thread left is ready=0 (got $(qa_marker "$C"))"
+C=$(qa_case qa_no_change_issue ':' NO_CHANGE=1 PUSHED= PR_URL=)
+check '[ -z "$(qa_marker "$C")" ] && [ "$(qa_heads "$C")" = 0 ]' \
+  "qa: a no-change run with no PR gets no marker and reads no head"
+
+C=$(qa_case qa_label_run ':' SLACK_CHANNEL= SLACK_THREAD_TS=)
+check '[ -z "$(qa_marker "$C")" ] && [ "$(qa_heads "$C")" = 0 ] && [ "$(qa_body "$C" | tail -1)" = "<!-- forge-run: 1 -->" ]' \
+  "qa: a run with no Slack thread gets no marker and reads no head"
+C=$(qa_case qa_no_pr ':' PR_URL=)
+check '[ -z "$(qa_marker "$C")" ] && [ "$(qa_heads "$C")" = 0 ]' "qa: a successful run with no PR gets no marker and reads no head"
+C=$(qa_case qa_unresolved ':' PR_UNRESOLVED=1)
+check '[ -z "$(qa_marker "$C")" ] && [ "$(qa_heads "$C")" = 0 ] && [[ "$(completion_of "$C")" == *"No open PR is linked"* ]]' \
+  "qa: an unresolved PR gets no marker and reads no head"
+C=$(qa_case qa_head_moved "printf '%s\n%s\n' $A40 $B40 > head_seq")
+check '[ -z "$(qa_marker "$C")" ] && grep -qxF "::notice::No forge-qa marker: the PR head moved while Report read its checks" "$C/report.log"' \
+  "qa: a head that moved during the checks read gives no marker, and the log says so"
+C=$(qa_case qa_head_unread 'touch head_fail_all')
+check '[ -z "$(qa_marker "$C")" ] && [ "$(qa_heads "$C")" = 2 ] && [ "$(grep -cx 5 "$C/sleep.log")" = 1 ] && grep -qxF "::notice::No forge-qa marker: the PR head could not be read" "$C/report.log"' \
+  "qa: an unreadable head is retried once, then gives no marker, and the log says so"
+C=$(qa_case qa_head_unread_after "printf '%s\n' $A40 > head_seq; touch head_fail_all")
+check '[ -z "$(qa_marker "$C")" ] && [ "$(qa_heads "$C")" = 3 ] && grep -qxF "::notice::No forge-qa marker: the PR head could not be read after the checks read" "$C/report.log"' \
+  "qa: a head that cannot be read after the checks read gives no marker, and the log says so"
+C=$(qa_case qa_head_retry "printf '\n%s\n%s\n' $A40 $A40 > head_seq")
+check '[ "$(qa_marker "$C")" = "<!-- forge-qa: ready=1 pr=7 head=$A40 -->" ] && [ "$(qa_heads "$C")" = 3 ]' \
+  "qa: a head read that fails once and then succeeds still gives the marker (got $(qa_marker "$C"))"
+C=$(qa_case qa_url_mismatch ':' PR_URL=https://github.com/o/other/pull/7)
+check '[ -z "$(qa_marker "$C")" ] && has "$C/report.log" "::notice::No forge-qa marker: the PR URL is not a PR of o/r"' \
+  "qa: a PR URL of another repository gives no marker, and the log says so"
+i=0
+for bad in "${A40:0:39}" "$(sha_of A)" "${A40:0:39}g" "$A40 -->"; do
+  i=$((i + 1))
+  C=$(qa_case "qa_head_bad_$i" "printf '%s\n' '$bad' > head_override")
+  check '[ -z "$(qa_marker "$C")" ] && [ "$(qa_body "$C" | grep -c "<!--")" = 1 ]' \
+    "qa: a head that is not 40 lowercase hex gives no marker (head '$bad')"
+done
 
 if [[ "$fail" -ne 0 ]]; then
   echo "❌ forge.yml contract test failed"
