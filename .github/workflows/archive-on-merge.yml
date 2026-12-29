@@ -101,6 +101,7 @@ jobs:
           repository: deriv-com/shared-actions
           ref: ${{ inputs.action_ref }}
           path: .shared-actions
+          persist-credentials: false
           sparse-checkout: |
             .github/actions/archive_on_merge
           sparse-checkout-cone-mode: true

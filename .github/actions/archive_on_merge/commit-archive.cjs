@@ -14,40 +14,53 @@
 // Requires Node.js 18 or newer for global `fetch`.
 
 const { execFileSync } = require("child_process");
-const fs = require("fs");
 const { fetchWithRetry, isValidRepo } = require("./archive-on-merge.cjs");
 
 const BRANCH_PREFIX = "archive-on-merge/";
 const STATUS_ADDITION = new Set(["A", "M", "T"]);
+const REGULAR_FILE_MODES = new Set(["100644", "100755"]);
 
 /**
  * `{ additions, deletions }` for `createCommitOnBranch` from the output of
- * `git diff --cached --name-status --no-renames -z`. Pure function.
+ * `git diff --cached --raw --no-abbrev --no-renames -z`. Pure function.
+ *
+ * `readBlob(oid)` returns the staged bytes. Contents come from the index and
+ * never from the working tree, and only regular files are accepted: opening a
+ * path would follow a symlink that a merged PR put under openspec/, and publish
+ * whatever it points at (the job's token, for example) in the archive commit.
  */
-function fileChangesFromStatus(nameStatusZ, readFile) {
-  const fields = nameStatusZ.split("\0");
+function fileChangesFromRawDiff(rawZ, readBlob) {
+  const fields = rawZ.split("\0");
   if (fields[fields.length - 1] === "") {
     fields.pop();
   }
   const additions = [];
   const deletions = [];
   for (let i = 0; i < fields.length; i += 2) {
-    const status = fields[i];
     const filePath = fields[i + 1];
-    if (filePath === undefined) {
-      throw new Error(`Malformed git status output: '${status}' has no path.`);
+    // ":<old mode> <new mode> <old oid> <new oid> <status>"
+    const match = fields[i].match(
+      /^:\d{6} (\d{6}) [0-9a-f]+ ([0-9a-f]+) ([A-Z]\d*)$/
+    );
+    if (!match || filePath === undefined) {
+      throw new Error(`Malformed git diff output: '${fields[i]}'.`);
     }
-    if (STATUS_ADDITION.has(status)) {
-      additions.push({
-        path: filePath,
-        contents: readFile(filePath).toString("base64"),
-      });
-    } else if (status === "D") {
+    const [, mode, oid, status] = match;
+    if (status === "D") {
       deletions.push({ path: filePath });
-    } else {
+    } else if (!STATUS_ADDITION.has(status)) {
       throw new Error(
         `Unsupported git status '${status}' for '${filePath}'; expected A, M, T or D.`
       );
+    } else if (!REGULAR_FILE_MODES.has(mode)) {
+      throw new Error(
+        `'${filePath}' is not a regular file (git mode ${mode}); refusing to archive it.`
+      );
+    } else {
+      additions.push({
+        path: filePath,
+        contents: readBlob(oid).toString("base64"),
+      });
     }
   }
   return { additions, deletions };
@@ -202,12 +215,12 @@ async function main() {
   }
 
   const git = (...args) =>
-    execFileSync("git", args, { encoding: "utf8", maxBuffer: 64 * 1024 * 1024 });
-  const sha = git("rev-parse", "HEAD").trim();
+    execFileSync("git", args, { maxBuffer: 64 * 1024 * 1024 });
+  const sha = git("rev-parse", "HEAD").toString().trim();
   // --no-renames: the mutation has no rename, only additions and deletions.
-  const fileChanges = fileChangesFromStatus(
-    git("diff", "--cached", "--name-status", "--no-renames", "-z"),
-    (filePath) => fs.readFileSync(filePath)
+  const fileChanges = fileChangesFromRawDiff(
+    git("diff", "--cached", "--raw", "--no-abbrev", "--no-renames", "-z").toString(),
+    (oid) => git("cat-file", "blob", oid)
   );
   if (!fileChanges.additions.length && !fileChanges.deletions.length) {
     throw new Error("Nothing is staged, so there is nothing to commit.");
@@ -227,7 +240,7 @@ async function main() {
 }
 
 module.exports = {
-  fileChangesFromStatus,
+  fileChangesFromRawDiff,
   upsertBranch,
   createSignedCommit,
   main,

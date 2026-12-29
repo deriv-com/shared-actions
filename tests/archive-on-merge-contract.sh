@@ -46,7 +46,7 @@ check '! grep -qE "^    secrets:" <<<"$CODE"' "callers need no secrets"
 
 check '! grep -qE "git (push|commit)" <<<"$CODE"' "no git push or git commit"
 check '[[ -f "$SCRIPT" ]]' "commit-archive.cjs exists"
-check 'before "persist-credentials: false" "repository: deriv-com/shared-actions"' "the caller checkout keeps no git credentials"
+check '[[ "$(grep -c "uses: actions/checkout@" <<<"$CODE")" == "$(grep -c "persist-credentials: false" <<<"$CODE")" ]]' "no checkout keeps git credentials"
 check 'before "git add openspec/" "node .shared-actions/$SCRIPT"' "the archive is staged before the API commit"
 check 'before "node .shared-actions/$SCRIPT" "gh pr create"' "the API commit comes before gh pr create"
 check 'before "gh pr create" "run: rm -rf .shared-actions"' "the shared-actions checkout is removed after its last use"

@@ -8,7 +8,7 @@ const path = require("node:path");
 const { execFile, execFileSync } = require("node:child_process");
 
 const {
-  fileChangesFromStatus,
+  fileChangesFromRawDiff,
   upsertBranch,
   createSignedCommit,
 } = require("./commit-archive.cjs");
@@ -47,73 +47,61 @@ const SHA = "0123456789abcdef0123456789abcdef01234567";
 const REPO = "owner/repo";
 const BRANCH = "archive-on-merge/foo";
 
-test("fileChangesFromStatus turns A, M and T into additions with base64 contents", () => {
-  const files = { "a.md": "alpha", "m.md": "mu", "t.md": "tau" };
-  const result = fileChangesFromStatus(
-    "A\0a.md\0M\0m.md\0T\0t.md\0",
-    (p) => Buffer.from(files[p])
+/** One `git diff --raw -z` entry. The new oid is derived from `id`. */
+const oidOf = (id) => id.padStart(40, "0");
+const raw = (status, filePath, { mode = "100644", id = "1" } = {}) =>
+  `:100644 ${mode} ${"0".repeat(40)} ${oidOf(id)} ${status}\0${filePath}\0`;
+
+test("fileChangesFromRawDiff turns A, M and T into additions with the staged bytes", () => {
+  const blobs = { [oidOf("a")]: "alpha", [oidOf("b")]: "mu", [oidOf("c")]: "tau" };
+  const result = fileChangesFromRawDiff(
+    raw("A", "a.md", { id: "a" }) +
+      raw("M", "dir/my file.md", { id: "b", mode: "100755" }) +
+      raw("T", "t.md", { id: "c" }),
+    (oid) => Buffer.from(blobs[oid])
   );
   assert.deepStrictEqual(result, {
     additions: [
       { path: "a.md", contents: b64("alpha") },
-      { path: "m.md", contents: b64("mu") },
+      { path: "dir/my file.md", contents: b64("mu") },
       { path: "t.md", contents: b64("tau") },
     ],
     deletions: [],
   });
 });
 
-test("fileChangesFromStatus turns D into a deletion with only the path", () => {
-  const result = fileChangesFromStatus("D\0gone.md\0", () => {
+test("fileChangesFromRawDiff turns D into a deletion without reading a blob", () => {
+  const result = fileChangesFromRawDiff(raw("D", "gone.md", { mode: "000000" }), () => {
     throw new Error("must not read a deleted file");
   });
-  assert.deepStrictEqual(result, {
-    additions: [],
-    deletions: [{ path: "gone.md" }],
-  });
+  assert.deepStrictEqual(result, { additions: [], deletions: [{ path: "gone.md" }] });
 });
 
-test("fileChangesFromStatus maps an archive move to one deletion and one addition", () => {
-  const result = fileChangesFromStatus(
-    "D\0openspec/changes/foo/tasks.md\0A\0openspec/changes/archive/2026-12-29-foo/tasks.md\0",
-    () => Buffer.from("- [x] done\n")
-  );
-  assert.deepStrictEqual(result, {
-    additions: [
-      {
-        path: "openspec/changes/archive/2026-12-29-foo/tasks.md",
-        contents: b64("- [x] done\n"),
-      },
-    ],
-    deletions: [{ path: "openspec/changes/foo/tasks.md" }],
-  });
+test("fileChangesFromRawDiff refuses symlinks and submodules without reading them", () => {
+  for (const mode of ["120000", "160000"]) {
+    assert.throws(
+      () =>
+        fileChangesFromRawDiff(raw("A", "link.md", { mode }), () => {
+          throw new Error("must not read it");
+        }),
+      new RegExp(`'link\\.md' is not a regular file \\(git mode ${mode}\\)`)
+    );
+  }
 });
 
-test("fileChangesFromStatus rejects an unknown status, naming it and the path", () => {
-  assert.throws(
-    () => fileChangesFromStatus("U\0conflict.md\0", () => Buffer.from("")),
-    /'U'.*conflict\.md/
-  );
-  assert.throws(
-    () => fileChangesFromStatus("R100\0old.md\0", () => Buffer.from("")),
-    /'R100'.*old\.md/
-  );
+test("fileChangesFromRawDiff rejects an unknown status or a malformed entry", () => {
+  const read = () => Buffer.from("");
+  assert.throws(() => fileChangesFromRawDiff(raw("U", "conflict.md"), read), /'U'.*conflict\.md/);
+  assert.throws(() => fileChangesFromRawDiff(raw("R100", "old.md"), read), /'R100'.*old\.md/);
+  assert.throws(() => fileChangesFromRawDiff("A\0a.md\0", read), /Malformed/);
+  assert.throws(() => fileChangesFromRawDiff(raw("A", "a.md").split("\0")[0], read), /Malformed/);
 });
 
-test("fileChangesFromStatus returns empty lists for empty input", () => {
-  assert.deepStrictEqual(fileChangesFromStatus("", () => Buffer.from("")), {
+test("fileChangesFromRawDiff returns empty lists for empty input", () => {
+  assert.deepStrictEqual(fileChangesFromRawDiff("", () => Buffer.from("")), {
     additions: [],
     deletions: [],
   });
-});
-
-test("fileChangesFromStatus keeps a path with a space as one path", () => {
-  const result = fileChangesFromStatus("A\0dir/my file.md\0", (p) =>
-    Buffer.from(p)
-  );
-  assert.deepStrictEqual(result.additions, [
-    { path: "dir/my file.md", contents: b64("dir/my file.md") },
-  ]);
 });
 
 test("upsertBranch creates a new branch with one POST and no PATCH", async (t) => {
@@ -255,7 +243,7 @@ function archiveRepo(t, { staged = true } = {}) {
     fs.renameSync(path.join(dir, OLD_FILE), path.join(dir, NEW_FILE));
     git("add", "openspec/");
   }
-  return { dir, head: git("rev-parse", "HEAD") };
+  return { dir, git, head: git("rev-parse", "HEAD") };
 }
 
 /** Run the script asynchronously, so the in-process stub server can answer it. */
@@ -337,4 +325,29 @@ test("the script fails without a request when nothing is staged", async (t) => {
   assert.notStrictEqual(result.code, 0);
   assert.match(result.stderr, /Nothing is staged/);
   assert.strictEqual(api.requests.length, 0);
+});
+
+test("the script never follows a staged symlink", async (t) => {
+  const { dir, git } = archiveRepo(t);
+  const secret = path.join(dir, "secret.txt");
+  fs.writeFileSync(secret, "do-not-publish");
+  fs.symlinkSync(secret, path.join(dir, path.dirname(NEW_FILE), "design.md"));
+  git("add", "openspec/");
+  const api = await stubApi(t, () => ({}));
+  const result = await runScript(dir, api);
+  assert.notStrictEqual(result.code, 0);
+  assert.match(result.stderr, /design\.md' is not a regular file/);
+  assert.strictEqual(api.requests.length, 0);
+});
+
+test("the script sends the staged bytes, not a later working-tree edit", async (t) => {
+  const { dir } = archiveRepo(t);
+  fs.writeFileSync(path.join(dir, NEW_FILE), "changed after staging");
+  const api = await stubApi(t, (url) => (url.pathname === "/graphql" ? committed : { status: 201, body: {} }));
+  const result = await runScript(dir, api);
+  assert.strictEqual(result.code, 0, result.stderr);
+  assert.strictEqual(
+    api.requests.at(-1).body.variables.input.fileChanges.additions[0].contents,
+    b64("- [x] done\n")
+  );
 });
