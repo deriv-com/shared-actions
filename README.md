@@ -124,6 +124,10 @@ jobs:
       pull-requests: write
 ```
 
+The archive commit is created through the GitHub API, so GitHub signs it and the
+workflow works in repositories that require signed commits. Callers need no
+extra secrets.
+
 Required input: `action_ref` (same ref as the workflow `uses:` pin). Optional:
 `base_branch` (default `master`), `node_version` (default `22`),
 `openspec_version` (default `1.6.0`).
@@ -141,6 +145,7 @@ node --test .github/actions/**/*.test.js
 
 # 2. Workflow & composite-action contract suites
 bash tests/ai-pr-review-contract.sh
+bash tests/archive-on-merge-contract.sh
 bash tests/qa-checklist-contract.sh
 bash tests/forge-contract.sh
 bash tests/forge-pr-text.sh

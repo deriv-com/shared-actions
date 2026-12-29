@@ -95,7 +95,14 @@ and retried up to 3 times with exponential backoff on network errors, timeouts,
 failure — a real answer — and fails immediately rather than retrying three
 times and burying the cause.
 
-## Why the script is `.cjs`
+## Committing the archive
+
+The action itself never commits or pushes. The reusable workflow does that with
+`commit-archive.cjs`, which sends the staged changes to the GitHub API (GraphQL
+`createCommitOnBranch`). GitHub signs those commits, so the archive PR also
+works in repositories that require signed commits.
+
+## Why the scripts are `.cjs`
 
 The reusable workflow checks the script out inside the caller's workspace, so
 Node takes its module type from the caller's `package.json`. The `.cjs`
@@ -106,7 +113,7 @@ Don't rename it back to `.js`.
 ## Tests
 
 ```bash
-node --test .github/actions/archive_on_merge/archive-on-merge.test.js
+node --test .github/actions/archive_on_merge/*.test.js
 ```
 
 No dependencies and no `package.json` — the tests use the runner built into

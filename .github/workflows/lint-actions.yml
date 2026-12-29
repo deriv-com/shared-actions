@@ -23,6 +23,7 @@ on:
       - '.github/actions/**'
       - '.github/prompts/**'
       - 'tests/ai-pr-review-contract.sh'
+      - 'tests/archive-on-merge-contract.sh'
       - 'tests/forge-contract.sh'
       - 'tests/forge-pr-text.sh'
       - 'tests/forge-resolver.sh'
@@ -120,6 +121,9 @@ jobs:
 
       - name: AI PR review contract tests
         run: bash tests/ai-pr-review-contract.sh
+
+      - name: Archive-on-merge contract tests
+        run: bash tests/archive-on-merge-contract.sh
 
       - name: Forge contract tests
         run: bash tests/forge-contract.sh
