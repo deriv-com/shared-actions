@@ -5,6 +5,9 @@ name: Archive on Merge
 # it to openspec/changes/archive/. Never pushes directly to a protected branch;
 # a human still merges the archive PR.
 #
+# The archive commit is made through the GitHub API, so GitHub signs it and the
+# workflow works where signed commits are required. Callers need no extra secrets.
+#
 # Caller example (thin wrapper in the consumer repo):
 #
 #   name: Archive on Merge
@@ -78,11 +81,13 @@ jobs:
     steps:
       # Shallow is enough: detection reads the PR's files from the API and
       # nothing walks a local commit range. The archive branch is cut from
-      # this single commit and pushes fine without history.
+      # this single commit through the API.
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
         with:
           fetch-depth: 1
           ref: ${{ inputs.base_branch }}
+          # Nothing pushes through git: the commit goes through the API.
+          persist-credentials: false
 
       # Fetch the archive script from shared-actions at the caller-supplied
       # action_ref (must match the workflow `uses:` pin). A second checkout is
@@ -96,6 +101,7 @@ jobs:
           repository: deriv-com/shared-actions
           ref: ${{ inputs.action_ref }}
           path: .shared-actions
+          persist-credentials: false
           sparse-checkout: |
             .github/actions/archive_on_merge
           sparse-checkout-cone-mode: true
@@ -119,21 +125,18 @@ jobs:
           DO_NOT_TRACK: "1"
         run: node .shared-actions/.github/actions/archive_on_merge/archive-on-merge.cjs
 
-      - name: Remove shared-actions checkout
-        if: always()
-        run: rm -rf .shared-actions
-
       - name: Open archive PR
         if: steps.archive.outputs.archived == 'true'
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           CHANGES: ${{ steps.archive.outputs.changes }}
           PR_NUMBER: ${{ github.event.pull_request.number }}
           BASE_BRANCH: ${{ inputs.base_branch }}
         run: |
           # The branch name is built from CHANGES, so an empty list would make
-          # it "archive-on-merge/" and fail at `git checkout -b` with git's own
-          # opaque "not a valid branch name". `archived=true` with no usable
+          # it "archive-on-merge/", which commit-archive.cjs refuses without
+          # saying why the name is empty. `archived=true` with no usable
           # name is reachable: the script derives `archived` from how many
           # changes openspec reported, but `changes` from those names filtered
           # through the kebab-case allowlist. Fail here, naming the cause.
@@ -154,38 +157,37 @@ jobs:
           BRANCH="archive-on-merge/$SLUG"
           echo "Archive branch: $BRANCH"
 
-          git config user.name "github-actions[bot]"
-          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
-
           # Idempotency: skip if a PR for this branch is already open.
           # `// empty` (rather than bare `.[0].number`) matters here: on no
           # match, `.[0]` is `null` and `.number` on `null` is still `null`,
           # which `jq` prints as the *string* "null" — truthy to `[ -n ]`.
-          EXISTING=$(gh pr list --state open --head "$BRANCH" --json number --jq '.[0].number // empty' || true)
+          # A failed lookup must fail the step: treated as "no PR", it would
+          # reset the branch of an open archive PR, and GitHub would close it.
+          EXISTING=$(gh pr list --state open --head "$BRANCH" --json number --jq '.[0].number // empty')
           if [ -n "$EXISTING" ]; then
             echo "PR #$EXISTING already open for $BRANCH — skipping."
             exit 0
           fi
 
-          git checkout -b "$BRANCH"
           git add openspec/
 
           # Guard against the edge case where `openspec archive` reported
-          # success but staged no filesystem changes — `git commit` would
-          # otherwise fail with a cryptic "nothing to commit" error.
+          # success but staged no filesystem changes: there is nothing to
+          # commit, and that is not a failure.
           if git diff --cached --quiet; then
-            echo "openspec archive reported success but staged no changes — nothing to push."
+            echo "openspec archive reported success but staged no changes — nothing to commit."
             exit 0
           fi
 
-          git commit -m "docs(openspec): archive completed change(s) - $CHANGES"
-
-          # Force-push: no PR is open for this branch, so anything already at
-          # that ref is a leftover from a closed-without-merge archive PR and
-          # would otherwise block the push as a non-fast-forward. The content
-          # is regenerated from the base branch on every run, so there is
-          # nothing here to preserve.
-          git push --force origin "HEAD:refs/heads/$BRANCH"
+          # Commit through the API, not `git commit` + `git push`: GitHub signs
+          # API commits, while a commit pushed with GITHUB_TOKEN is unsigned
+          # and is rejected where signed commits are required (#228).
+          #
+          # The script creates the branch, or resets it if it exists: no PR is
+          # open for it, so anything already there is a leftover from a
+          # closed-without-merge archive PR. The content is regenerated from
+          # the base branch on every run, so there is nothing to preserve.
+          BRANCH="$BRANCH" node .shared-actions/.github/actions/archive_on_merge/commit-archive.cjs
 
           # If two runs raced past the check above, the loser fails here
           # ("a pull request for branch ... already exists") rather than
@@ -195,3 +197,8 @@ jobs:
             --body "Automated archive triggered by the merge of #${PR_NUMBER}. Moves ${CHANGES} to \`openspec/changes/archive/\` and syncs specs, per \`openspec archive --yes\`." \
             --base "$BASE_BRANCH" \
             --head "$BRANCH"
+
+      # After the step above, which runs a script from this checkout.
+      - name: Remove shared-actions checkout
+        if: always()
+        run: rm -rf .shared-actions
