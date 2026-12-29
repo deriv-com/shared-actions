@@ -135,8 +135,8 @@ jobs:
           BASE_BRANCH: ${{ inputs.base_branch }}
         run: |
           # The branch name is built from CHANGES, so an empty list would make
-          # it "archive-on-merge/" and fail at `git checkout -b` with git's own
-          # opaque "not a valid branch name". `archived=true` with no usable
+          # it "archive-on-merge/", which commit-archive.cjs refuses without
+          # saying why the name is empty. `archived=true` with no usable
           # name is reachable: the script derives `archived` from how many
           # changes openspec reported, but `changes` from those names filtered
           # through the kebab-case allowlist. Fail here, naming the cause.
@@ -161,7 +161,9 @@ jobs:
           # `// empty` (rather than bare `.[0].number`) matters here: on no
           # match, `.[0]` is `null` and `.number` on `null` is still `null`,
           # which `jq` prints as the *string* "null" — truthy to `[ -n ]`.
-          EXISTING=$(gh pr list --state open --head "$BRANCH" --json number --jq '.[0].number // empty' || true)
+          # A failed lookup must fail the step: treated as "no PR", it would
+          # reset the branch of an open archive PR, and GitHub would close it.
+          EXISTING=$(gh pr list --state open --head "$BRANCH" --json number --jq '.[0].number // empty')
           if [ -n "$EXISTING" ]; then
             echo "PR #$EXISTING already open for $BRANCH — skipping."
             exit 0

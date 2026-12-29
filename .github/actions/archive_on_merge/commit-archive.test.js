@@ -97,6 +97,29 @@ test("fileChangesFromRawDiff rejects an unknown status or a malformed entry", ()
   assert.throws(() => fileChangesFromRawDiff(raw("A", "a.md").split("\0")[0], read), /Malformed/);
 });
 
+test("fileChangesFromRawDiff warns about an executable file and still adds it", () => {
+  const warnings = [];
+  const result = fileChangesFromRawDiff(
+    raw("A", "plain.md") + raw("A", "run.sh", { mode: "100755" }),
+    () => Buffer.from("x"),
+    (message) => warnings.push(message)
+  );
+  assert.deepStrictEqual(result.additions.map((file) => file.path), ["plain.md", "run.sh"]);
+  assert.deepStrictEqual(warnings, ['"run.sh" loses its executable flag in the archive commit.']);
+});
+
+test("fileChangesFromRawDiff refuses a path that is not UTF-8", () => {
+  for (const status of ["A", "D"]) {
+    const bytes = Buffer.from(raw(status, "caf\xe9.md"), "latin1");
+    assert.throws(
+      () => fileChangesFromRawDiff(bytes.toString(), () => Buffer.from("")),
+      /not a valid UTF-8 path/
+    );
+  }
+  const valid = fileChangesFromRawDiff(raw("D", "café.md"), () => Buffer.from(""));
+  assert.deepStrictEqual(valid.deletions, [{ path: "café.md" }]);
+});
+
 test("fileChangesFromRawDiff returns empty lists for empty input", () => {
   assert.deepStrictEqual(fileChangesFromRawDiff("", () => Buffer.from("")), {
     additions: [],

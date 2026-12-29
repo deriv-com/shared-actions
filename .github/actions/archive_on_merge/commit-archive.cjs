@@ -18,7 +18,8 @@ const { fetchWithRetry, isValidRepo } = require("./archive-on-merge.cjs");
 
 const BRANCH_PREFIX = "archive-on-merge/";
 const STATUS_ADDITION = new Set(["A", "M", "T"]);
-const REGULAR_FILE_MODES = new Set(["100644", "100755"]);
+const EXECUTABLE_MODE = "100755";
+const REGULAR_FILE_MODES = new Set(["100644", EXECUTABLE_MODE]);
 
 /**
  * `{ additions, deletions }` for `createCommitOnBranch` from the output of
@@ -28,8 +29,11 @@ const REGULAR_FILE_MODES = new Set(["100644", "100755"]);
  * never from the working tree, and only regular files are accepted: opening a
  * path would follow a symlink that a merged PR put under openspec/, and publish
  * whatever it points at (the job's token, for example) in the archive commit.
+ *
+ * The mutation has no file mode, so an executable file is archived as a plain
+ * one. `warn(message)` reports it; failing would lose the whole archive.
  */
-function fileChangesFromRawDiff(rawZ, readBlob) {
+function fileChangesFromRawDiff(rawZ, readBlob, warn = () => {}) {
   const fields = rawZ.split("\0");
   if (fields[fields.length - 1] === "") {
     fields.pop();
@@ -45,6 +49,11 @@ function fileChangesFromRawDiff(rawZ, readBlob) {
     if (!match || filePath === undefined) {
       throw new Error(`Malformed git diff output: '${fields[i]}'.`);
     }
+    // git paths are bytes. One that is not UTF-8 decodes to U+FFFD, and the API
+    // would then get the name of a different file.
+    if (filePath.includes("\uFFFD")) {
+      throw new Error(`'${filePath}' is not a valid UTF-8 path; rename the file.`);
+    }
     const [, mode, oid, status] = match;
     if (status === "D") {
       deletions.push({ path: filePath });
@@ -57,6 +66,9 @@ function fileChangesFromRawDiff(rawZ, readBlob) {
         `'${filePath}' is not a regular file (git mode ${mode}); refusing to archive it.`
       );
     } else {
+      if (mode === EXECUTABLE_MODE) {
+        warn(`${JSON.stringify(filePath)} loses its executable flag in the archive commit.`);
+      }
       additions.push({
         path: filePath,
         contents: readBlob(oid).toString("base64"),
@@ -220,7 +232,8 @@ async function main() {
   // --no-renames: the mutation has no rename, only additions and deletions.
   const fileChanges = fileChangesFromRawDiff(
     git("diff", "--cached", "--raw", "--no-abbrev", "--no-renames", "-z").toString(),
-    (oid) => git("cat-file", "blob", oid)
+    (oid) => git("cat-file", "blob", oid),
+    (message) => console.log(`::warning::${message}`)
   );
   if (!fileChanges.additions.length && !fileChanges.deletions.length) {
     throw new Error("Nothing is staged, so there is nothing to commit.");
