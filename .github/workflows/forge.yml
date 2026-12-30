@@ -3885,7 +3885,8 @@ jobs:
           # Whether the PR is a draft, and why (forge-agent#475). Forge opens
           # one when its own review still blocks the change (the note in its
           # last review comment says so) or a question needs a person (listed
-          # in the description). PR_DRAFT is 1, 0, or empty when it could not
+          # in the description). GitHub keeps the flag on a closed PR, which
+          # doesn't count. PR_DRAFT is 1, 0, or empty when it could not
           # be read; one retry 5s later, as for the head.
           PR_DRAFT=""
           DRAFT_WHY=""
@@ -3893,9 +3894,9 @@ jobs:
             local out tries=0
             while [ "$tries" -lt 2 ]; do
               [ "$tries" -gt 0 ] && sleep 5
-              out=$(gh pr view "$PR_URL" --json isDraft,body,comments 2>/dev/null | jq -r '
+              out=$(gh pr view "$PR_URL" --json isDraft,state,body,comments 2>/dev/null | jq -r '
                 if (.isDraft | type) != "boolean" then empty
-                elif .isDraft | not then "0"
+                elif (.isDraft | not) or .state != "OPEN" then "0"
                 else
                   ([ .comments[]?.body // "" | select(startswith("<!-- forge-quality-review -->")) ] | last // "") as $review
                   | [ (if ($review | test("review is still BLOCKED[^\\n]*, so this PR is a draft")) then "blocked" else empty end),
@@ -4119,8 +4120,8 @@ jobs:
               blocked+questions) DRAFT_LINE="The PR is a draft, because Forge's own review still blocks it and its description lists questions that need a person's decision. Deal with both, then mark it ready for review." ;;
               *) DRAFT_LINE="The PR is a draft. Mark it ready for review when it is finished." ;;
             esac
+            [ "$QA_THREAD" = "1" ] && DRAFT_LINE="${DRAFT_LINE} That doesn't start a QA request, so ask for QA yourself."
             DRAFT_LINE="${DRAFT_LINE} AI reviewers skip drafts."
-            [ "$QA_THREAD" = "1" ] && DRAFT_LINE="${DRAFT_LINE} Forge doesn't ask for QA on it later, so ask for that yourself."
           fi
           if [ -n "${DSTP_ERROR:-}" ]; then
             STOP="Stopped: $(printf '%s' "$DSTP_ERROR" | slack_escape | cut -c1-500)"

@@ -1247,11 +1247,11 @@ case "$args" in
     else echo '{"state": "OPEN", "body": "", "isCrossRepository": false, "closingIssuesReferences": [{"number": 1213, "repository": {"name": "r", "owner": {"login": "o"}}}]}'; fi ;;
   "pr view https://github.com/o/r/pull/7 --json baseRefName --jq .baseRefName") echo master ;;
   "pr view https://github.com/o/r/pull/7 --json title,body") cat "$S/pr.json" ;;
-  "pr view https://github.com/o/r/pull/7 --json isDraft,body,comments")
+  "pr view https://github.com/o/r/pull/7 --json isDraft,state,body,comments")
     # draft.json: the PR as Report reads it. By default it is not a draft.
     if [ -f "$S/draft_fail" ]; then echo "gh: Bad Gateway (HTTP 502)" >&2; exit 1
     elif [ -f "$S/draft.json" ]; then cat "$S/draft.json"
-    else echo '{"isDraft": false, "body": "", "comments": []}'; fi ;;
+    else echo '{"isDraft": false, "state": "OPEN", "body": "", "comments": []}'; fi ;;
   "pr checkout"*) : ;;
   "pr comment https://github.com/o/r/pull/7 --body-file "*)
     n=$(ls "$S" | grep -c '^pr_comment\.' || true); cp "${@: -1}" "$S/pr_comment.$((n + 1)).md" ;;
@@ -3194,7 +3194,7 @@ done
 # review must not read as done.
 draft_json() {  # draft_json <PR body> <comment body...>  -> draft.json in the current dir
   local body="$1"; shift
-  jq -nc --arg body "$body" '{isDraft: true, body: $body, comments: [$ARGS.positional[] | {body: .}]}' --args "$@" > draft.json
+  jq -nc --arg body "$body" '{isDraft: true, state: "OPEN", body: $body, comments: [$ARGS.positional[] | {body: .}]}' --args "$@" > draft.json
 }
 BLOCKED_REVIEW='<!-- forge-quality-review -->
 The review is still BLOCKED, so this PR is a draft. A person should mark it ready for review once the findings are dealt with.'
@@ -3205,7 +3205,7 @@ DRAFT_ENV=('UNRELATED_CHECKS=[]' FORGE_COMMAND=auto PUSHED= AI_APPROVALS=0 REVIE
 
 C=$(qa_case draft_blocked "$QA_ALL_GREEN; draft_json '' \"\$BLOCKED_REVIEW\"" "${DRAFT_ENV[@]}")
 DRAFT_TEXT=$(completion_of "$C")
-check '[[ "$DRAFT_TEXT" == *"⚠️ Opened <https://github.com/o/r/pull/7|PR #7> as a draft for issue"* ]] && [[ "$DRAFT_TEXT" == *"because Forge'"'"'s own review still blocks it. Deal with the findings"* ]] && [[ "$DRAFT_TEXT" == *"AI reviewers skip drafts. Forge doesn'"'"'t ask for QA on it later"* ]]' \
+check '[[ "$DRAFT_TEXT" == *"⚠️ Opened <https://github.com/o/r/pull/7|PR #7> as a draft for issue"* ]] && [[ "$DRAFT_TEXT" == *"because Forge'"'"'s own review still blocks it. Deal with the findings"* ]] && [[ "$DRAFT_TEXT" == *"mark it ready for review. That doesn'"'"'t start a QA request, so ask for QA yourself. AI reviewers skip drafts."* ]]' \
   "draft: the completion warns, says the PR is a draft that Forge's own review blocks, and that QA is asked by hand"
 check '[[ "$DRAFT_TEXT" != *"no remaining issues"* && "$DRAFT_TEXT" != *"questions"* && "$DRAFT_TEXT" != *"No AI reviewer"* ]] && [ "$(reactions "$C" add)" = warning ] && [ "$(cat "$C/quiet.txt" 2>/dev/null || true)" != "✅ PR opened" ]' \
   "draft: nothing says that AI reviewers found no issues, and the reaction is a warning"
@@ -3230,6 +3230,8 @@ check '[[ "$(completion_of "$C")" == *"The PR is a draft."* ]]' "draft: a confli
 C=$(qa_case draft_label_run "$QA_ALL_GREEN; draft_json '' \"\$BLOCKED_REVIEW\"" "${DRAFT_ENV[@]}" SLACK_CHANNEL= SLACK_THREAD_TS=)
 check '[[ "$(qa_body "$C")" == *"The PR is a draft, because"* && "$(qa_body "$C")" != *"QA"* ]]' \
   "draft: a run with no Slack thread says nothing about QA"
+C=$(qa_case draft_closed "$QA_ALL_GREEN; draft_json ''; sed -i.bak 's/OPEN/CLOSED/' draft.json" "${DRAFT_ENV[@]}")
+check '[[ "$(completion_of "$C")" != *"draft"* ]]' "draft: a closed PR that still has the draft flag is not called a draft"
 C=$(qa_case draft_unread 'touch draft_fail')
 check '[ "$(qa_marker "$C")" = "<!-- forge-qa: ready=0 pr=7 head=$A40 -->" ] && [[ "$(completion_of "$C")" != *"draft"* ]] && has "$C/report.log" "::notice::Could not read whether the PR is a draft"' \
   "draft: an unread draft state is ready=0, claims nothing, and the log says so"
