@@ -1247,6 +1247,11 @@ case "$args" in
     else echo '{"state": "OPEN", "body": "", "isCrossRepository": false, "closingIssuesReferences": [{"number": 1213, "repository": {"name": "r", "owner": {"login": "o"}}}]}'; fi ;;
   "pr view https://github.com/o/r/pull/7 --json baseRefName --jq .baseRefName") echo master ;;
   "pr view https://github.com/o/r/pull/7 --json title,body") cat "$S/pr.json" ;;
+  "pr view https://github.com/o/r/pull/7 --json isDraft,state,body,comments")
+    # draft.json: the PR as Report reads it. By default it is not a draft.
+    if [ -f "$S/draft_fail" ]; then echo "gh: Bad Gateway (HTTP 502)" >&2; exit 1
+    elif [ -f "$S/draft.json" ]; then cat "$S/draft.json"
+    else echo '{"isDraft": false, "state": "OPEN", "body": "", "comments": []}'; fi ;;
   "pr checkout"*) : ;;
   "pr comment https://github.com/o/r/pull/7 --body-file "*)
     n=$(ls "$S" | grep -c '^pr_comment\.' || true); cp "${@: -1}" "$S/pr_comment.$((n + 1)).md" ;;
@@ -3099,6 +3104,14 @@ check '[ "$(qa_marker "$C")" = "<!-- forge-qa: ready=0 pr=7 head=$A40 -->" ]' \
 C=$(qa_case qa_review_none ':' REVIEW_STATE=none)
 check '[ "$(qa_marker "$C")" = "<!-- forge-qa: ready=0 pr=7 head=$A40 -->" ]' \
   "qa: a review gate that found no AI review of the head is ready=0 (got $(qa_marker "$C"))"
+check '[[ "$(completion_of "$C")" == *"No AI reviewer has reviewed the latest commit."* && "$(completion_of "$C")" != *"approved this PR"* ]]' \
+  "an approval of an earlier commit is not called an approval of the PR"
+C=$(qa_case qa_review_unjudged ':' REVIEW_STATE= REVIEW_HEAD=)
+check '[ "$(qa_marker "$C")" = "<!-- forge-qa: ready=0 pr=7 head=$A40 -->" ] && [[ "$(completion_of "$C")" == *"are green."* && "$(completion_of "$C")" != *"approved this PR"* ]]' \
+  "an approval from before the last push is not called an approval of the PR when the review gate did not run after it"
+C=$(qa_case qa_review_none_replied ':' REVIEW_STATE=none AI_APPROVALS=0 AI_REVIEWS_REPLIED=1 AI_REVIEWS_REPLIED_COUNT=2)
+check '[[ "$(completion_of "$C")" == *"Replied on the PR to 2 AI review comments. No AI reviewer has reviewed the latest commit."* ]]' \
+  "a run that replied to reviews says when the latest commit has none"
 C=$(qa_case qa_ci_failing ':' 'UNRELATED_CHECKS=[]')
 check '[ "$(qa_marker "$C")" = "<!-- forge-qa: ready=0 pr=7 head=$A40 -->" ]' \
   "qa: a failing non-ignored check is ready=0 (got $(qa_marker "$C"))"
@@ -3182,6 +3195,67 @@ for bad in "${A40:0:39}" "$(sha_of A)" "${A40:0:39}g" "$A40 -->"; do
   check '[ -z "$(qa_marker "$C")" ] && [ "$(qa_body "$C" | grep -c "<!--")" = 1 ]' \
     "qa: a head that is not 40 lowercase hex gives no marker (head '$bad')"
 done
+
+# --- draft PRs (forge-agent#475) ---------------------------------------------
+# The engine opens a draft when its own review still blocks the change or a
+# question needs a person. The AI reviewers skip drafts, so green CI without a
+# review must not read as done.
+draft_json() {  # draft_json <PR body> <comment body...>  -> draft.json in the current dir
+  local body="$1"; shift
+  jq -nc --arg body "$body" '{isDraft: true, state: "OPEN", body: $body, comments: [$ARGS.positional[] | {body: .}]}' --args "$@" > draft.json
+}
+BLOCKED_REVIEW='<!-- forge-quality-review -->
+The review is still BLOCKED, so this PR is a draft. A person should mark it ready for review once the findings are dealt with.'
+BOTH_REVIEW="<!-- forge-quality-review -->
+The review is still BLOCKED and questions in the description need a person's decision, so this PR is a draft."
+OWNER_QUESTION="- Not built, because it needs a person's decision: raise the limit?"
+DRAFT_ENV=('UNRELATED_CHECKS=[]' FORGE_COMMAND=auto PUSHED= AI_APPROVALS=0 REVIEW_STATE=none SLACK_PROGRESS_TS=2.2)
+card_of() { jq -rs '[.[] | select(.url | endswith("chat.update")) | .p.text] | last // ""' "$1/slack.jsonl" 2>/dev/null || true; }
+
+C=$(qa_case draft_blocked "$QA_ALL_GREEN; draft_json '' \"\$BLOCKED_REVIEW\"" "${DRAFT_ENV[@]}")
+DRAFT_TEXT=$(completion_of "$C")
+check '[[ "$DRAFT_TEXT" == *"⚠️ Opened <https://github.com/o/r/pull/7|PR #7> as a draft for issue"* ]] && [[ "$DRAFT_TEXT" == *"because Forge'"'"'s own review still blocks it. Deal with the findings"* ]] && [[ "$DRAFT_TEXT" == *"mark it ready for review. That doesn'"'"'t start a QA request, so ask for QA yourself. AI reviewers skip drafts."* ]]' \
+  "draft: the completion warns, says the PR is a draft that Forge's own review blocks, and that QA is asked by hand"
+check '[[ "$DRAFT_TEXT" != *"no remaining issues"* && "$DRAFT_TEXT" != *"questions"* && "$DRAFT_TEXT" != *"No AI reviewer"* ]] && [ "$(reactions "$C" add)" = warning ] && [ "$(card_of "$C")" = "⚠️ The PR is a draft, see the reply below" ]' \
+  "draft: nothing says that AI reviewers found no issues, and the reaction and card are a warning (got $(card_of "$C"))"
+check '[ "$(qa_marker "$C")" = "<!-- forge-qa: ready=0 pr=7 head=$A40 -->" ] && [[ "$(qa_body "$C")" == *"Opened #7 as a draft."*"- The PR is a draft, because"* ]] && [ ! -s "$C/unhandled.log" ]' \
+  "draft: the issue comment says it too, and the PR is ready=0"
+C=$(qa_case draft_questions "$QA_ALL_GREEN; draft_json \"\$OWNER_QUESTION\"" "${DRAFT_ENV[@]}")
+check '[[ "$(completion_of "$C")" == *"lists questions that need a person'"'"'s decision. Answer them"* && "$(completion_of "$C")" != *"still blocks"* ]]' \
+  "draft: questions for a person are named as the reason"
+C=$(qa_case draft_both "$QA_ALL_GREEN; draft_json \"\$OWNER_QUESTION\" \"\$BOTH_REVIEW\"" "${DRAFT_ENV[@]}")
+check '[[ "$(completion_of "$C")" == *"review still blocks it and its description lists questions"* ]]' "draft: both reasons are named"
+C=$(qa_case draft_other "$QA_ALL_GREEN; draft_json '' \"\$BLOCKED_REVIEW\" '<!-- forge-quality-review --> APPROVED'" "${DRAFT_ENV[@]}")
+check '[[ "$(completion_of "$C")" == *"The PR is a draft. Mark it ready for review when it is finished."* ]]' \
+  "draft: only the last review of Forge counts as the reason"
+C=$(qa_case draft_approved "draft_json ''")
+check '[ "$(qa_marker "$C")" = "<!-- forge-qa: ready=0 pr=7 head=$A40 -->" ] && [[ "$(completion_of "$C")" == *"⚠️ Updated"*"The PR is a draft."*"approved this PR"* && "$(completion_of "$C")" != *"skip drafts"* ]]' \
+  "draft: a draft is ready=0 even with an approval of its head, and the reply doesn't say that AI reviewers skip it"
+C=$(qa_case draft_no_change "draft_json ''" NO_CHANGE=1 PUSHED= SLACK_PROGRESS_TS=2.2)
+check '[ "$(card_of "$C")" = "⚠️ The PR is a draft, see the reply below" ] && [ "$(reactions "$C" add)" = warning ] && [[ "$(completion_of "$C")" == *"⚠️ Checked"* ]]' \
+  "draft: a no-change run ends with a warning, not a shrug (got $(card_of "$C"))"
+check '[ "$(qa_marker "$C")" = "<!-- forge-qa: ready=0 pr=7 head=$A40 -->" ] && [[ "$(completion_of "$C")" == *"Nothing was committed."*"The PR is a draft."* ]]' \
+  "draft: a no-change run says so and is ready=0"
+C=$(qa_case draft_update "draft_json ''" FORGE_COMMAND=update "PR_HEAD_SHA=$A40" SLACK_PROGRESS_TS=2.2)
+check '[[ "$(completion_of "$C")" == *"⚠️ "*"The PR is a draft."* ]] && [[ "$(card_of "$C")" == "⚠️ "*", the PR is a draft" ]] && [ "$(reactions "$C" add)" = warning ]' \
+  "draft: a conflicts-only update says so, with a warning (got $(card_of "$C"))"
+C=$(qa_case draft_ci_pending "printf 'test\tpending\t0\thttps://x/4\t\n' > pr_checks.txt; draft_json '' \"\$BLOCKED_REVIEW\"" "${DRAFT_ENV[@]}")
+check '[[ "$(completion_of "$C")" == *"⏳ Opened"*"as a draft"* ]] && [ "$(reactions "$C" add)" = warning ] && [ "$(card_of "$C")" = "⏳ CI still running, the PR is a draft" ]' \
+  "draft: with CI still running the card says draft and the reaction is a warning (got $(card_of "$C"), $(reactions "$C" add))"
+C=$(qa_case draft_label_run "$QA_ALL_GREEN; draft_json '' \"\$BLOCKED_REVIEW\"" "${DRAFT_ENV[@]}" SLACK_CHANNEL= SLACK_THREAD_TS=)
+check '[[ "$(qa_body "$C")" == *"The PR is a draft, because"* && "$(qa_body "$C")" != *"QA"* ]]' \
+  "draft: a run with no Slack thread says nothing about QA"
+C=$(qa_case draft_closed "$QA_ALL_GREEN; draft_json ''; sed -i.bak 's/OPEN/CLOSED/' draft.json" "${DRAFT_ENV[@]}")
+check '[[ "$(completion_of "$C")" == *"Opened <https://github.com/o/r/pull/7|PR #7> for issue"* && "$(completion_of "$C")" != *"draft"* ]]' "draft: a closed PR that still has the draft flag is not called a draft"
+C=$(qa_case draft_unread 'touch draft_fail')
+check '[ "$(qa_marker "$C")" = "<!-- forge-qa: ready=0 pr=7 head=$A40 -->" ] && [[ "$(completion_of "$C")" != *"draft"* ]] && has "$C/report.log" "::notice::Could not read whether the PR is a draft"' \
+  "draft: an unread draft state is ready=0, claims nothing, and the log says so"
+C=$(qa_case no_ai_review "$QA_ALL_GREEN" "${DRAFT_ENV[@]}")
+check '[[ "$(completion_of "$C")" == *"All CI is green. No AI reviewer has reviewed the latest commit."* && "$(completion_of "$C")" != *"no remaining issues"* ]]' \
+  "a PR without an AI review of its latest commit is not called clean"
+C=$(qa_case ai_review_clean "$QA_ALL_GREEN" "${DRAFT_ENV[@]}" REVIEW_STATE=approved)
+check '[[ "$(completion_of "$C")" == *"All CI is green. AI reviewers reported no remaining issues."* ]]' \
+  "an approved latest commit still reads as no remaining issues"
 
 if [[ "$fail" -ne 0 ]]; then
   echo "❌ forge.yml contract test failed"
