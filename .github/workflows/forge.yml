@@ -4112,7 +4112,7 @@ jobs:
           }
           # What a draft needs from a person (forge-agent#475). Nothing starts
           # QA again once somebody marks the PR ready, so the line says that
-          # too, on a run that would have asked for it.
+          # too, on every Slack-thread run, whatever else is still open.
           DRAFT_LINE=""
           if [ "$PR_DRAFT" = "1" ]; then
             case "$DRAFT_WHY" in
@@ -4122,7 +4122,9 @@ jobs:
               *) DRAFT_LINE="The PR is a draft. Mark it ready for review when it is finished." ;;
             esac
             [ "$QA_THREAD" = "1" ] && DRAFT_LINE="${DRAFT_LINE} That doesn't start a QA request, so ask for QA yourself."
-            DRAFT_LINE="${DRAFT_LINE} AI reviewers skip drafts."
+            case "${REVIEW_STATE:-}" in
+              ""|none) DRAFT_LINE="${DRAFT_LINE} AI reviewers skip drafts." ;;
+            esac
           fi
           if [ -n "${DSTP_ERROR:-}" ]; then
             STOP="Stopped: $(printf '%s' "$DSTP_ERROR" | slack_escape | cut -c1-500)"
@@ -4655,7 +4657,9 @@ jobs:
               # known: say what Forge did, never that they approved (#196).
               FACTS="${GREEN_WORDING}."
               [ "${AI_REVIEWS_REPLIED:-}" = "1" ] && FACTS="${FACTS} Replied on the PR to $(plural "${AI_REVIEWS_REPLIED_COUNT:-0}" "AI review comment" "AI review comments")."
-            elif [ "$(num_or_zero "${AI_APPROVALS:-}")" != "0" ] && [ "${REVIEW_STATE:-}" != "none" ]; then
+            elif [ "$(num_or_zero "${AI_APPROVALS:-}")" != "0" ] && [ "${REVIEW_STATE:-}" = "approved" ]; then
+              # AI_APPROVALS can be from before the last push, so the review
+              # gate must have judged the latest commit too.
               FACTS="${GREEN_WORDING}. The AI reviewer approved this PR and raised no new defects."
             elif [ "${AI_REVIEWS_REPLIED:-}" = "1" ]; then
               FACTS="${GREEN_WORDING}. Replied on the PR to $(plural "${AI_REVIEWS_REPLIED_COUNT:-0}" "AI review comment" "AI review comments")."
@@ -4735,6 +4739,9 @@ jobs:
               QUIET="✅ PR updated"
             else
               QUIET="✅ Nothing left to fix"
+            fi
+            if [ "$PR_DRAFT" = "1" ] && [ "$EMOJI" = "⏳" ]; then
+              QUIET="${QUIET}, the PR is a draft"
             fi
             REACTION="white_check_mark"
             { [ "$EMOJI" = "⚠️" ] || [ "$PR_DRAFT" = "1" ]; } && REACTION="warning"
