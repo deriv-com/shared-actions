@@ -3882,6 +3882,39 @@ jobs:
               fi
             fi
           fi
+          # Whether the PR is a draft, and why (forge-agent#475). Forge opens
+          # one when its own review still blocks the change (the note in its
+          # last review comment says so) or a question needs a person (listed
+          # in the description). PR_DRAFT is 1, 0, or empty when it could not
+          # be read; one retry 5s later, as for the head.
+          PR_DRAFT=""
+          DRAFT_WHY=""
+          read_pr_draft() {
+            local out tries=0
+            while [ "$tries" -lt 2 ]; do
+              [ "$tries" -gt 0 ] && sleep 5
+              out=$(gh pr view "$PR_URL" --json isDraft,body,comments 2>/dev/null | jq -r '
+                if (.isDraft | type) != "boolean" then empty
+                elif .isDraft | not then "0"
+                else
+                  ([ .comments[]?.body // "" | select(startswith("<!-- forge-quality-review -->")) ] | last // "") as $review
+                  | [ (if ($review | test("review is still BLOCKED[^\\n]*, so this PR is a draft")) then "blocked" else empty end),
+                      (if ((.body // "") | contains("needs a person\u0027s decision: ")) then "questions" else empty end) ]
+                  | "1 " + join("+")
+                end' 2>/dev/null || true)
+              if [ -n "$out" ]; then
+                PR_DRAFT="${out%% *}"
+                [ "$PR_DRAFT" = "1" ] && DRAFT_WHY="${out#1 }"
+                return 0
+              fi
+              tries=$((tries + 1))
+            done
+            echo "::notice::Could not read whether the PR is a draft"
+            return 0
+          }
+          if [ -n "${PR_URL:-}" ] && [ "${PR_UNRESOLVED:-}" != "1" ]; then
+            read_pr_draft
+          fi
           echo "ci_failing=$CI_FAILING"
           echo "ci_pending=$CI_PENDING"
           echo "ci_state=$CI_STATE"
@@ -4062,17 +4095,33 @@ jobs:
           # as approved. Without a judged head it is never ready. An
           # AI-reviews-only run reports zero threads and Slack requests
           # because it left them out, so it also needs Run Forge's count of
-          # the human items it held back to be exactly 0.
+          # the human items it held back to be exactly 0. A draft is never
+          # ready, nor is a PR whose draft state could not be read.
           QA_MARK=0
           QA_READY=0
           qa_clean() {
             [ "${OUTCOME:-}" = "success" ] \
               && [ "${REVISE_TROUBLE:-}" != "1" ] \
+              && [ "$PR_DRAFT" = "0" ] \
               && { [ "${AI_REVIEWS_ONLY:-false}" != "true" ] || [ "${HUMAN_ITEMS_HELD:-}" = "0" ]; } \
               && [ "${REVIEW_STATE:-}" = "approved" ] \
               && [[ "${REVIEW_HEAD:-}" =~ ^[0-9a-f]{40}$ ]] \
               && [ "$REVIEW_HEAD" = "$QA_HEAD" ]
           }
+          # What a draft needs from a person (forge-agent#475). Nothing starts
+          # QA again once somebody marks the PR ready, so the line says that
+          # too, on a run that would have asked for it.
+          DRAFT_LINE=""
+          if [ "$PR_DRAFT" = "1" ]; then
+            case "$DRAFT_WHY" in
+              blocked) DRAFT_LINE="The PR is a draft, because Forge's own review still blocks it. Deal with the findings in its comment on the PR, then mark it ready for review." ;;
+              questions) DRAFT_LINE="The PR is a draft, because its description lists questions that need a person's decision. Answer them, then mark it ready for review." ;;
+              blocked+questions) DRAFT_LINE="The PR is a draft, because Forge's own review still blocks it and its description lists questions that need a person's decision. Deal with both, then mark it ready for review." ;;
+              *) DRAFT_LINE="The PR is a draft. Mark it ready for review when it is finished." ;;
+            esac
+            DRAFT_LINE="${DRAFT_LINE} AI reviewers skip drafts."
+            [ "$QA_THREAD" = "1" ] && DRAFT_LINE="${DRAFT_LINE} Forge doesn't ask for QA on it later, so ask for that yourself."
+          fi
           if [ -n "${DSTP_ERROR:-}" ]; then
             STOP="Stopped: $(printf '%s' "$DSTP_ERROR" | slack_escape | cut -c1-500)"
             TROUBLE=""
@@ -4373,8 +4422,8 @@ jobs:
               REACTION="warning"
               LEAD="⚠️"
             fi
-            DETAILS_SLACK=$(detail_lines '• ' "$STOP" "$DONE" "$ITEMS_SUMMARY" "$HANDLED" ${REVIEW_LINES[@]+"${REVIEW_LINES[@]}"} "$CONFLICT_LINE" "$NOT_OURS" "$TROUBLE")
-            DETAILS_MD=$(detail_lines '- ' "$STOP" "$DONE" "$ITEMS_SUMMARY" "$HANDLED" ${REVIEW_LINES[@]+"${REVIEW_LINES[@]}"} "$CONFLICT_LINE" "$NOT_OURS" "$TROUBLE")
+            DETAILS_SLACK=$(detail_lines '• ' "$STOP" "$DRAFT_LINE" "$DONE" "$ITEMS_SUMMARY" "$HANDLED" ${REVIEW_LINES[@]+"${REVIEW_LINES[@]}"} "$CONFLICT_LINE" "$NOT_OURS" "$TROUBLE")
+            DETAILS_MD=$(detail_lines '- ' "$STOP" "$DRAFT_LINE" "$DONE" "$ITEMS_SUMMARY" "$HANDLED" ${REVIEW_LINES[@]+"${REVIEW_LINES[@]}"} "$CONFLICT_LINE" "$NOT_OURS" "$TROUBLE")
             BODY=$(printf '🔨 %s %s\n\n%s\nTook %s.' "$HEAD_MD" "$FACTS" "${DETAILS_MD:+$DETAILS_MD$NL}" "$TOOK")
             LABEL="forge:done"
             # A no-change run on a PR is marked too: a revise that changes
@@ -4522,8 +4571,8 @@ jobs:
               ⚠️*|✅*) ;;
               *) QUIET="${EMOJI:-✅} ${QUIET}" ;;
             esac
-            DETAILS_SLACK=$(detail_lines '• ' "$STOP" "$CONFLICT_LINE" "$CI_LINE" "$SCAN_LINE" "$AI_LINE" "$OFFER" "$TROUBLE")
-            DETAILS_MD=$(detail_lines '- ' "$STOP" "$CONFLICT_LINE" "$CI_LINE" "$SCAN_LINE" "$AI_LINE" "$OFFER" "$TROUBLE")
+            DETAILS_SLACK=$(detail_lines '• ' "$STOP" "$DRAFT_LINE" "$CONFLICT_LINE" "$CI_LINE" "$SCAN_LINE" "$AI_LINE" "$OFFER" "$TROUBLE")
+            DETAILS_MD=$(detail_lines '- ' "$STOP" "$DRAFT_LINE" "$CONFLICT_LINE" "$CI_LINE" "$SCAN_LINE" "$AI_LINE" "$OFFER" "$TROUBLE")
             BODY=$(printf '🔨 %s\n\n%s\nTook %s.' "$(headline "#${PR_NUM}" "")" "${DETAILS_MD:+$DETAILS_MD$NL}" "$TOOK")
             SLACK_TEXT=$(printf '%s%s%s\n%sTook %s.' "$WHO" "${EMOJI:+$EMOJI }" "$(headline "$PR_SLACK" "$ISSUE_OF")" "${DETAILS_SLACK:+$DETAILS_SLACK$NL}" "$TOOK")
             REACTION="white_check_mark"
@@ -4599,21 +4648,28 @@ jobs:
               FACTS="${GREEN_WORDING}. The AI reviewer approved this PR and raised no new defects."
             elif [ "${AI_REVIEWS_REPLIED:-}" = "1" ]; then
               FACTS="${GREEN_WORDING}. Replied on the PR to $(plural "${AI_REVIEWS_REPLIED_COUNT:-0}" "AI review comment" "AI review comments")."
-            elif [ "${AI_READ:-}" = "1" ]; then
+            elif [ "${AI_READ:-}" = "1" ] && [ "${REVIEW_STATE:-}" = "approved" ]; then
               FACTS="${GREEN_WORDING}. AI reviewers reported no remaining issues."
+            elif [ "${AI_READ:-}" = "1" ] && [ "${REVIEW_STATE:-}" = "none" ] && [ "$PR_DRAFT" != "1" ]; then
+              # No review of the latest commit is not a clean review.
+              FACTS="${GREEN_WORDING}. No AI reviewer has reviewed the latest commit."
             else
-              # The review state was never read this run, so say nothing
-              # about the AI reviewers.
+              # The review state was never read this run, or the PR is a
+              # draft and its own line says so: nothing about the AI reviewers.
               FACTS="${GREEN_WORDING}."
             fi
+            # A draft needs a person before it is done.
+            [ "$PR_DRAFT" = "1" ] && [ "$EMOJI" = "✅" ] && EMOJI="⚠️"
             # A stopped dstp run (conflict, red verify, a blocked call) leads.
             [ -n "$STOP" ] && EMOJI="⚠️"
             if [ "$MODE" = "revise" ] && [ "${PUSHED:-}" != "1" ] && { [ -n "$STOP" ] || [ "${REVISE_TROUBLE:-}" = "1" ]; }; then
               HEAD_SLACK="Could not revise ${PR_SLACK}${ISSUE_OF}."
               HEAD_MD="Could not revise #${PR_NUM}."
             elif [ "$MODE" = "auto" ]; then
-              HEAD_SLACK="Opened ${PR_SLACK} for issue ${ISSUE_LINK}."
-              HEAD_MD="Opened #${PR_NUM}."
+              AS_DRAFT=""
+              [ "$PR_DRAFT" = "1" ] && AS_DRAFT=" as a draft"
+              HEAD_SLACK="Opened ${PR_SLACK}${AS_DRAFT} for issue ${ISSUE_LINK}."
+              HEAD_MD="Opened #${PR_NUM}${AS_DRAFT}."
             elif [ "${PUSHED:-}" = "1" ]; then
               HEAD_SLACK="Updated ${PR_SLACK}${ISSUE_OF}."
               HEAD_MD="Updated #${PR_NUM}."
@@ -4621,8 +4677,8 @@ jobs:
               HEAD_SLACK="Checked ${PR_SLACK}${ISSUE_OF}."
               HEAD_MD="Checked #${PR_NUM}."
             fi
-            DETAILS_SLACK=$(detail_lines '• ' "$STOP" "$CONFLICT_LINE" "$DONE" "$ITEMS_SUMMARY" "$FACTS" ${REVIEW_LINES[@]+"${REVIEW_LINES[@]}"} "$IGNORED_LINE" "$NOT_OURS" "$TROUBLE")
-            DETAILS_MD=$(detail_lines '- ' "$STOP" "$CONFLICT_LINE" "$DONE" "$ITEMS_SUMMARY" "$FACTS" ${REVIEW_LINES[@]+"${REVIEW_LINES[@]}"} "$IGNORED_LINE" "$NOT_OURS" "$TROUBLE")
+            DETAILS_SLACK=$(detail_lines '• ' "$STOP" "$DRAFT_LINE" "$CONFLICT_LINE" "$DONE" "$ITEMS_SUMMARY" "$FACTS" ${REVIEW_LINES[@]+"${REVIEW_LINES[@]}"} "$IGNORED_LINE" "$NOT_OURS" "$TROUBLE")
+            DETAILS_MD=$(detail_lines '- ' "$STOP" "$DRAFT_LINE" "$CONFLICT_LINE" "$DONE" "$ITEMS_SUMMARY" "$FACTS" ${REVIEW_LINES[@]+"${REVIEW_LINES[@]}"} "$IGNORED_LINE" "$NOT_OURS" "$TROUBLE")
             # A failed read leads the completion, so it never reads as done.
             if [ -n "${READ_FAILED:-}" ]; then
               EMOJI="⚠️"
@@ -4656,6 +4712,8 @@ jobs:
               QUIET="⏳ CI still running"
             elif [ "$EMOJI" = "⚠️" ] && [ "$CI_STATE" = "ok" ] && [ "${CI_FAILING:-0}" != "0" ]; then
               QUIET="⚠️ CI failing, see the reply below"
+            elif [ "$PR_DRAFT" = "1" ] && [ "$EMOJI" = "⚠️" ]; then
+              QUIET="⚠️ The PR is a draft, see the reply below"
             elif [ "$EMOJI" = "⚠️" ]; then
               QUIET="⚠️ Needs a look, see the reply below"
             elif [ "$MODE" = "auto" ]; then
