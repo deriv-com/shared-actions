@@ -3887,7 +3887,8 @@ jobs:
           # last review comment says so) or a question needs a person (listed
           # in the description). GitHub keeps the flag on a closed PR, which
           # doesn't count. PR_DRAFT is 1, 0, or empty when it could not
-          # be read; one retry 5s later, as for the head.
+          # be read; one retry 5s later, as for the head. The reason only picks
+          # the wording, so the comment's author isn't checked.
           PR_DRAFT=""
           DRAFT_WHY=""
           read_pr_draft() {
@@ -4402,6 +4403,10 @@ jobs:
               QUIET="⚠️ Needs a look, see the reply below"
               REACTION="warning"
               LEAD="⚠️"
+            elif [ "$PR_DRAFT" = "1" ]; then
+              QUIET="⚠️ The PR is a draft, see the reply below"
+              REACTION="warning"
+              LEAD="⚠️"
             fi
             TARGET_SLACK="$ISSUE_LINK"
             TARGET_MD="this issue"
@@ -4568,6 +4573,11 @@ jobs:
                 OFFER="This run only handled the conflicts. Tag @Forge and ask for a revise if you want the failing checks fixed."
               fi
             fi
+            # A draft needs a person before it is done.
+            if [ "$PR_DRAFT" = "1" ] && [ "$HEAD_KIND" != "failed" ]; then
+              EMOJI="${EMOJI:-⚠️}"
+              QUIET="${QUIET#✅ }, the PR is a draft"
+            fi
             case "$QUIET" in
               ⚠️*|✅*) ;;
               *) QUIET="${EMOJI:-✅} ${QUIET}" ;;
@@ -4577,7 +4587,7 @@ jobs:
             BODY=$(printf '🔨 %s\n\n%s\nTook %s.' "$(headline "#${PR_NUM}" "")" "${DETAILS_MD:+$DETAILS_MD$NL}" "$TOOK")
             SLACK_TEXT=$(printf '%s%s%s\n%sTook %s.' "$WHO" "${EMOJI:+$EMOJI }" "$(headline "$PR_SLACK" "$ISSUE_OF")" "${DETAILS_SLACK:+$DETAILS_SLACK$NL}" "$TOOK")
             REACTION="white_check_mark"
-            [ "$EMOJI" = "⚠️" ] && REACTION="warning"
+            { [ "$EMOJI" = "⚠️" ] || [ "$PR_DRAFT" = "1" ]; } && REACTION="warning"
             LABEL="forge:done"
           elif [ -n "${PR_URL:-}" ]; then
             PUSHED_PENDING=0
@@ -4645,14 +4655,16 @@ jobs:
               # known: say what Forge did, never that they approved (#196).
               FACTS="${GREEN_WORDING}."
               [ "${AI_REVIEWS_REPLIED:-}" = "1" ] && FACTS="${FACTS} Replied on the PR to $(plural "${AI_REVIEWS_REPLIED_COUNT:-0}" "AI review comment" "AI review comments")."
-            elif [ "$(num_or_zero "${AI_APPROVALS:-}")" != "0" ]; then
+            elif [ "$(num_or_zero "${AI_APPROVALS:-}")" != "0" ] && [ "${REVIEW_STATE:-}" != "none" ]; then
               FACTS="${GREEN_WORDING}. The AI reviewer approved this PR and raised no new defects."
             elif [ "${AI_REVIEWS_REPLIED:-}" = "1" ]; then
               FACTS="${GREEN_WORDING}. Replied on the PR to $(plural "${AI_REVIEWS_REPLIED_COUNT:-0}" "AI review comment" "AI review comments")."
+              [ "${REVIEW_STATE:-}" = "none" ] && [ "$PR_DRAFT" != "1" ] && FACTS="${FACTS} No AI reviewer has reviewed the latest commit."
             elif [ "${AI_READ:-}" = "1" ] && [ "${REVIEW_STATE:-}" = "approved" ]; then
               FACTS="${GREEN_WORDING}. AI reviewers reported no remaining issues."
             elif [ "${AI_READ:-}" = "1" ] && [ "${REVIEW_STATE:-}" = "none" ] && [ "$PR_DRAFT" != "1" ]; then
-              # No review of the latest commit is not a clean review.
+              # No review of the latest commit is not a clean review, and an
+              # approval of an earlier commit doesn't count for it.
               FACTS="${GREEN_WORDING}. No AI reviewer has reviewed the latest commit."
             else
               # The review state was never read this run, or the PR is a
@@ -4725,7 +4737,7 @@ jobs:
               QUIET="✅ Nothing left to fix"
             fi
             REACTION="white_check_mark"
-            [ "$EMOJI" = "⚠️" ] && REACTION="warning"
+            { [ "$EMOJI" = "⚠️" ] || [ "$PR_DRAFT" = "1" ]; } && REACTION="warning"
             LABEL="forge:done"
           elif [ -n "${CLAIM_ERROR:-}" ]; then
             # The claim step could not keep forge:running on the issue, so it
@@ -4801,7 +4813,8 @@ jobs:
           # environmental checks do not count), nothing is left to address,
           # the run ended cleanly with no stop or failed read, and Run
           # Forge's review gate judged the AI reviews of that same head as
-          # approved. A failed or cancelled run with a PR is ready=0. Built
+          # approved. A draft, a PR whose draft state could not be read, and a
+          # failed or cancelled run with a PR are ready=0. Built
           # only from checked values; with the PR number or head unknown
           # there is no marker, and the log says why.
           if [ "$QA_READY" != "1" ] || ! qa_clean; then
